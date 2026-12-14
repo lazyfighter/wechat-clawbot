@@ -17,6 +17,8 @@ import { normalizeConfig, snapshotConfig, HOT_FIELDS, type ClawbotConfig } from 
 import { WechatBridge } from "./bridge.js";
 import { InboundRouter } from "./inbound.js";
 import { WorkspaceSessions } from "./workspace-sessions.js";
+import { prewarmSpeechHelper } from "./voice.js";
+import { hostSpeech, logVoiceSetup } from "./voice-setup.js";
 import { ApprovalRelay } from "./approvals.js";
 import { tryRegisterQuestionProvider } from "./questions.js";
 import { runMonitor } from "./monitor.js";
@@ -27,6 +29,7 @@ import { registerSubagentModelPolicy } from "./subagent-model.js";
 import { registerModelsRoute } from "./models-route.js";
 import { registerMcpRoutes } from "./mcp-route.js";
 import { registerOwnerNotifyTool } from "./owner-notify.js";
+import { onTaskSessionEvent, registerReportTaskTool, REPORT_TOOL, resumeCodexTasks, resumeDshTasks, taskTable } from "./tasks.js";
 import { CalendarHelper, HELPER_NAME, registerCalendarStatusRoute } from "./mac-calendar.js";
 import { AlarmService, registerCardRoutes } from "./mac-alarms.js";
 import { CodexPeer } from "./codex-peer.js";
@@ -37,7 +40,7 @@ import { registerWechatAskTool, uploadFileTo } from "./tool.js";
 import { ensureMemoryFile } from "./memory.js";
 import { addSecretaryRules, hasSecretaryRules, registerMemoryOpenRoute, removeSecretaryRules, upgradeSecretaryRules } from "./secretary.js";
 import { registerPermissionRoutes } from "./permissions.js";
-import { isHostSchedule, migrateLegacyReminders, type HostSchedule } from "./schedule-migrate.js";
+import { resolveHostSchedule, migrateLegacyReminders, type HostSchedule } from "./schedule-migrate.js";
 import { resolveStateDir } from "./ilink/storage/state-dir.js";
 import {
   resolveWeixinAccount,
@@ -46,6 +49,7 @@ import {
   type ResolvedWeixinAccount,
 } from "./ilink/auth/accounts.js";
 import { sendMessageWeixin } from "./ilink/messaging/send.js";
+import { raiseConnectAttemptTimeout } from "./ilink/api/api.js";
 import { stripEmoji, stripWechatCodes } from "./emoji.js";
 import { setLogLevel, logger } from "./ilink/util/logger.js";
 import { registerWorkspaceInstructionsFilter } from "./workspace-instructions.js";
@@ -74,6 +78,14 @@ export function apply(ctx: Context, rawConfig?: Partial<ClawbotConfig>): () => P
   const config = normalizeConfig(snapshotConfig(rawConfig));
   setLogLevel(config.logLevel);
   setBotAgent(config.botAgent);
+
+  // Node gives up on each of a server's addresses after 250–500 ms while
+  // connecting, and WeChat's server is often slower than that to answer: every
+  // reply was lost on such networks (issue #10). Only ever raised.
+  const attempt = raiseConnectAttemptTimeout();
+  if (attempt !== undefined && attempt.after !== attempt.before) {
+    logger.info(`network: connecting now waits up to ${attempt.after} ms per address (Node's default was ${attempt.before} ms)`);
+  }
 
   // Mutating `config` in place is what makes adoption work at all: bridge,
   // inbound, approvals and the tools each hold a reference to this same object
@@ -124,7 +136,9 @@ export function apply(ctx: Context, rawConfig?: Partial<ClawbotConfig>): () => P
     // agent (and part of the prompt cache), so these restart the WeChat
     // listener in place: the old bridge takes its tools back (bridge.ts
     // releaseTools), the new one registers the new set. No plugin reload.
-    const toolSwitches = hot.filter((key) => key === "macCalendar" || key === "codexPeer");
+    const toolSwitches = hot.filter(
+      (key) => key === "macCalendar" || key === "codexPeer" || key === "claudePeer",
+    );
     if (toolSwitches.length > 0 && !superseded) {
       if (hot.includes("codexPeer") && config.codexPeer !== true) codexPeer.close();
       void (async () => {
@@ -189,7 +203,10 @@ export function apply(ctx: Context, rawConfig?: Partial<ClawbotConfig>): () => P
   // sessions are never affected. This covers agents that the harness resumes
   // directly from GUI messages without running the bridge's agent setup.
   try {
-    registerWechatGuidanceGlobal(ctx, config.sessionId, config);
+    // DSH 0.2.2 changed how `schedule_create` takes its timing; the guidance
+    // must describe whichever generation this Host runs. The service is
+    // injected below, so pass a getter rather than a value.
+    registerWechatGuidanceGlobal(ctx, config.sessionId, config, () => hostSchedule?.generation ?? 1);
     logger.info(`clawbot: wechat guidance registered globally (session=${config.sessionId})`);
   } catch (err) {
     logger.warn(`clawbot: global guidance registration failed: ${String(err)}`);
@@ -294,10 +311,11 @@ export function apply(ctx: Context, rawConfig?: Partial<ClawbotConfig>): () => P
   };
   ctx.inject(["schedule"], (scoped) => {
     const service = (scoped as unknown as { schedule?: unknown }).schedule;
-    if (!isHostSchedule(service)) return;
-    hostSchedule = service;
+    const resolved = resolveHostSchedule(service);
+    if (!resolved) return;
+    hostSchedule = resolved;
     scoped.effect(() => () => {
-      if (hostSchedule === service) hostSchedule = undefined;
+      if (hostSchedule === resolved) hostSchedule = undefined;
     });
     carryOverLegacyReminders();
   });
@@ -340,6 +358,17 @@ export function apply(ctx: Context, rawConfig?: Partial<ClawbotConfig>): () => P
     registerOwnerNotifyTool(ctx, { config, sendText, getAccount: () => currentAccount, backlog });
   } catch (err) {
     logger.warn(`notify_wechat: registration failed: ${String(err).slice(0, 200)}`);
+  }
+  // report_task for the conversations dispatch_task starts (tasks.ts), global like notify_wechat.
+  const taskDeps = { config, sendText, getAccount: () => currentAccount, backlog, table: () => taskTable() };
+  try {
+    registerReportTaskTool(ctx, taskDeps);
+    // Codex tasks whose run was going when DSH stopped (detached, so still going or ended meanwhile).
+    resumeCodexTasks(taskTable());
+    // DSH tasks a restart cut off (only right after DSH started; a plugin reload leaves them alone).
+    resumeDshTasks(ctx, taskDeps);
+  } catch (err) {
+    logger.warn(`${REPORT_TOOL}: registration failed: ${String(err).slice(0, 200)}`);
   }
 
   // What the settings card shows under the calendar switch. No event content —
@@ -427,7 +456,13 @@ export function apply(ctx: Context, rawConfig?: Partial<ClawbotConfig>): () => P
           config,
         });
       }, (text) => bridge?.noteRoute(text)),
+      hostSpeech: () => hostSpeech(ctx),
     });
+    // A voice message WeChat sends without its transcript is transcribed on
+    // this machine (voice.ts); have the helper compiled before the first one.
+    if (config.voiceTranscribe !== false) prewarmSpeechHelper();
+    // Where voice stands, once DSH's other plugins have had a moment to start.
+    setTimeout(() => { void logVoiceSetup({ ctx, config }); }, 8000).unref?.();
 
     abort = new AbortController();
     const signal = abort.signal;
@@ -565,7 +600,31 @@ export function apply(ctx: Context, rawConfig?: Partial<ClawbotConfig>): () => P
     codexPeer.close();
     await stopMonitor(reason);
   });
+  // Make the effective working directory visible. Without a configured `cwd` the
+  // session records the host process's directory, which is not something the
+  // settings show (an Electron host lands in its own profile directory), and a
+  // typo in `cwd` used to be accepted silently.
+  const effectiveCwd = config.cwd ?? process.cwd();
+  if (config.cwd !== undefined && !fs.existsSync(config.cwd)) {
+    logger.warn(`cwd: ${config.cwd} does not exist; the session will record it anyway`);
+  }
+  logger.info(
+    `cwd: ${effectiveCwd} (${config.cwd === undefined ? "host process directory, cwd not configured" : "from config"})`,
+  );
   logger.info(`clawbot instance #${claim.id} active`);
+
+  // A task's turn that ends without a report is reported anyway (tasks.ts), only by the current instance.
+  (ctx.on as unknown as (name: string, cb: (session: { id: unknown }, event: { type: string; data?: unknown }) => void) => unknown)(
+    "session/event",
+    (session, event) => {
+      if (!claim.isCurrent()) return;
+      try {
+        onTaskSessionEvent(ctx, taskDeps, session, event);
+      } catch (err) {
+        logger.warn(`tasks: session event: ${String(err).slice(0, 160)}`);
+      }
+    },
+  );
   if (config.autoStart) {
     void claim.ready.then(() => {
       if (claim.isCurrent()) startMonitor();

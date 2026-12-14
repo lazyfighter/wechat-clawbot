@@ -5,6 +5,8 @@
  * (see `cordis.patch.yml` and the profile's own patch layer). Every field has
  * a safe default, so the row can be as small as `{ autoStart: true }`.
  */
+import path from "node:path";
+
 import Schema from "@deepseek-ai/schemastery";
 
 import type { LogLevel } from "./ilink/util/logger.js";
@@ -151,12 +153,39 @@ export interface ClawbotConfig {
   workspaceInstructions: boolean;
 
   /**
+   * Transcribe a voice message on this machine when WeChat sends it without
+   * its transcript (see `src/voice.ts`). WeChat usually sends the text along
+   * and nothing here runs. When it does not, the audio is turned into text by
+   * DSH's own speech recognition when the owner has it switched on (any
+   * platform), else by the system's on-device speech models on a Mac with
+   * macOS 26 or later: the audio stays on the machine and macOS asks for no
+   * permission. On by default — off, such a message gets a one-line reply
+   * saying the bot cannot hear it. Hot: read per message.
+   */
+  voiceTranscribe: boolean;
+  /** BCP 47 tag of the language people speak to the bot in (zh-CN, en-US, …), for the Mac's own models. Hot. */
+  voiceLanguage: string;
+
+  /**
    * Whether the `/plugins/clawbot/mcp/*` bridge answers requests — the surface
    * an MCP client (the bundled clawbot-mcp, or a Claude Code MCP server) calls. Off makes every route
    * return 403 while leaving them registered, so this is a live kill switch
    * rather than something needing a restart.
    */
   mcpBridge: boolean;
+
+  /**
+   * The model a task's conversation runs on (dispatch_task, tasks.ts): a
+   * provider and model id as the web UI lists them, and an optional reasoning
+   * effort. Set on that conversation only. Both empty: the web UI's default
+   * model. Hot: read at each dispatch.
+   */
+  taskProvider: string;
+  taskModel: string;
+  taskEffort: string;
+  /** dispatch_task(agent: codex): the Codex model and effort; empty = Codex's own settings (~/.codex/config.toml). */
+  taskCodexModel: string;
+  taskCodexEffort: string;
 
   /**
    * Codex peer tools for the WeChat bot (list/read/relay/progress). Off by
@@ -169,6 +198,17 @@ export interface ClawbotConfig {
    */
   codexPeer: boolean;
   codexTransport: "socket" | "stdio";
+  /**
+   * Register the Claude Code peer tools (list / read / relay). On by default,
+   * but the tools are registered only when Claude Code is on this computer
+   * (`claudeCodePresent()`): every registered tool rides along on every request
+   * (about 3,500 characters for these three), so a deployment without Claude
+   * Code no longer pays for them, while one that has it keeps them without
+   * touching a setting. `false` never registers them. Flipping it restarts the
+   * WeChat listener, which rebuilds the tool list, so the tools and prompt stay
+   * byte-stable between flips (prompt cache).
+   */
+  claudePeer: boolean;
 
   /**
    * 全天候秘书, the all-day secretary: the macOS Calendar (mac-calendar.ts: read
@@ -271,9 +311,17 @@ export const DEFAULT_CONFIG: ClawbotConfig = {
   autoMemory: true,
   idleCompaction: true,
   workspaceInstructions: true,
+  voiceTranscribe: true,
+  voiceLanguage: "zh-CN",
   mcpBridge: true,
+  taskProvider: "",
+  taskModel: "",
+  taskEffort: "",
+  taskCodexModel: "",
+  taskCodexEffort: "",
   codexPeer: false,
   codexTransport: "socket",
+  claudePeer: true,
   macCalendar: false,
   macCalendarName: "",
   macCalendarAlert: true,
@@ -292,6 +340,13 @@ function asStringArray(value: unknown): string[] {
 }
 
 /** Merge a raw (possibly partial) row config over the defaults. */
+/** A language tag as typed (zh-CN, zh_CN, en-us); anything that is not one falls back to the default. */
+function normalizeVoiceLanguage(value: unknown): string {
+  if (typeof value !== "string") return DEFAULT_CONFIG.voiceLanguage;
+  const tag = value.trim().replace(/_/g, "-");
+  return /^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/.test(tag) ? tag : DEFAULT_CONFIG.voiceLanguage;
+}
+
 export function normalizeConfig(raw?: Partial<ClawbotConfig> | Record<string, unknown>): ClawbotConfig {
   const r = (raw ?? {}) as Record<string, unknown>;
   return {
@@ -301,7 +356,10 @@ export function normalizeConfig(raw?: Partial<ClawbotConfig> | Record<string, un
       typeof r.sessionId === "string" && r.sessionId.trim()
         ? r.sessionId.trim()
         : DEFAULT_CONFIG.sessionId,
-    cwd: typeof r.cwd === "string" && r.cwd.trim() ? r.cwd : undefined,
+    // Resolve once, here: the value is used as `meta.cwd` when the session is
+    // created and as the base for relative tool paths, so a relative path would
+    // otherwise be read against whatever directory the host happens to have.
+    cwd: typeof r.cwd === "string" && r.cwd.trim() ? path.resolve(r.cwd.trim()) : undefined,
     forwardQuestions:
       typeof r.forwardQuestions === "boolean"
         ? r.forwardQuestions
@@ -352,11 +410,21 @@ export function normalizeConfig(raw?: Partial<ClawbotConfig> | Record<string, un
         : undefined,
     workspaceInstructions:
       typeof r.workspaceInstructions === "boolean" ? r.workspaceInstructions : DEFAULT_CONFIG.workspaceInstructions,
+    voiceTranscribe:
+      typeof r.voiceTranscribe === "boolean" ? r.voiceTranscribe : DEFAULT_CONFIG.voiceTranscribe,
+    voiceLanguage: normalizeVoiceLanguage(r.voiceLanguage),
     mcpBridge:
       typeof r.mcpBridge === "boolean" ? r.mcpBridge : DEFAULT_CONFIG.mcpBridge,
+    taskProvider: typeof r.taskProvider === "string" ? r.taskProvider.trim() : DEFAULT_CONFIG.taskProvider,
+    taskModel: typeof r.taskModel === "string" ? r.taskModel.trim() : DEFAULT_CONFIG.taskModel,
+    taskEffort: typeof r.taskEffort === "string" ? r.taskEffort.trim() : DEFAULT_CONFIG.taskEffort,
+    taskCodexModel: typeof r.taskCodexModel === "string" ? r.taskCodexModel.trim() : DEFAULT_CONFIG.taskCodexModel,
+    taskCodexEffort: typeof r.taskCodexEffort === "string" ? r.taskCodexEffort.trim() : DEFAULT_CONFIG.taskCodexEffort,
     codexPeer:
       typeof r.codexPeer === "boolean" ? r.codexPeer : DEFAULT_CONFIG.codexPeer,
     codexTransport: r.codexTransport === "stdio" ? "stdio" : "socket",
+    claudePeer:
+      typeof r.claudePeer === "boolean" ? r.claudePeer : DEFAULT_CONFIG.claudePeer,
     macCalendar:
       typeof r.macCalendar === "boolean" ? r.macCalendar : DEFAULT_CONFIG.macCalendar,
     macCalendarName: typeof r.macCalendarName === "string" ? r.macCalendarName.trim().slice(0, 60) : DEFAULT_CONFIG.macCalendarName,
@@ -448,12 +516,41 @@ export const BaseConfig = Schema.object({
       + "关掉则微信会话里不再自动塞这些文件——DSH 每次文件改动都会重发整份,"
       + "bot 只在某个项目里干过一次活,那份文件也会一直跟着涨。网页会话和子代理不受影响。",
     ),
+  voiceTranscribe: Schema.boolean()
+    .default(true)
+    .description(
+      "语音没带文字时在本机转写(默认开):微信一般会把语音转成文字一起发来,这时什么都不做。"
+      + "哪次没带文字,就在这台电脑上转成文字:先用 DSH 自带的「语音输入」(在「插件」里打开,各平台都能用),"
+      + "它没开时 Mac(macOS 26 及以上)用系统自带的听写模型。"
+      + "语音不出这台电脑,也不用授权。关掉则这种语音只回一句「听不了」。",
+    ),
+  voiceLanguage: Schema.string()
+    .default("zh-CN")
+    .description("对 bot 说话用的语言,只给 Mac 自带的转写用(DSH 的「语音输入」自己认语言),写语言代码:zh-CN、zh-TW、yue-CN、en-US、ja-JP……系统里要有这种语言的听写"),
   mcpBridge: Schema.boolean()
     .default(true)
     .description("开放 MCP 桥(/plugins/clawbot/mcp/*):让 Claude Code / Codex 列出/读取/驱动 DSH 会话,并通过 bot 给你发微信。只监听本机,而且每个请求都要 token"),
+  taskProvider: Schema.string()
+    .default("")
+    .description("派活(dispatch_task)开出来的会话用哪个模型:provider(网页模型列表里的那个名字)。和 taskModel 都空着就用网页的默认模型;只给那个会话选,不改默认"),
+  taskModel: Schema.string()
+    .default("")
+    .description("派活的会话用的模型 id(和 taskProvider 一起填)"),
+  taskEffort: Schema.string()
+    .default("")
+    .description("派活的会话的思考档位(可空,空着用模型自己的默认)"),
+  taskCodexModel: Schema.string()
+    .default("")
+    .description("派给 Codex 的活(dispatch_task 选 codex)用哪个模型。空着用 Codex 自己的设置(~/.codex/config.toml)"),
+  taskCodexEffort: Schema.string()
+    .default("")
+    .description("派给 Codex 的活的思考档位(low / medium / high / xhigh)。空着用 Codex 自己的设置"),
   codexPeer: Schema.boolean()
     .default(false)
     .description("【改动会重启微信监听】让微信 bot 查看 Codex 项目/会话、转发消息和查询进度(默认关)。关着时这几个工具不发给模型,不占 token"),
+  claudePeer: Schema.boolean()
+    .default(true)
+    .description("【改动会重启微信监听】让微信 bot 查看 Claude Code 会话、读取与转发消息。开着时,这台电脑上有 Claude Code 才注册这三个工具(没有就不发给模型、不占 token);关掉就一直不注册"),
   codexTransport: Schema.union(["socket", "stdio"] as const)
     .default("socket")
     .description("【改动会重启微信监听】socket 通过 WebSocket 连接共享 Codex App Server;stdio 启动独立后台服务,只能在明确允许续聊后执行历史任务"),
@@ -572,8 +669,17 @@ export const HOT_FIELDS = new Set<keyof ClawbotConfig>([
   "idleCompaction",
   "idleCompactionTokens",
   "workspaceInstructions",
+  // Read per voice message (voice.ts).
+  "voiceTranscribe",
+  "voiceLanguage",
   "stripEmoji",
   "mcpBridge",
+  // Read at each dispatch (tasks.ts).
+  "taskProvider",
+  "taskModel",
+  "taskEffort",
+  "taskCodexModel",
+  "taskCodexEffort",
   "maxImageEdge",
   "imageQuality",
   "compressThresholdBytes",
@@ -588,6 +694,7 @@ export const HOT_FIELDS = new Set<keyof ClawbotConfig>([
   // WeChat listener when one flips, so the tool list is rebuilt.
   "macCalendar",
   "codexPeer",
+  "claudePeer",
   // Read on each calendar call.
   "macCalendarName",
   "macCalendarAlert",

@@ -22,9 +22,12 @@ import { SessionId, type Session, type SessionEvent } from "@deepseek-ai/dsh-ses
 import { createUserMessage, type UserMessage } from "@deepseek-ai/dsh-llm";
 import { zonedStamp } from "./localtime.js";
 import { compressForUpload } from "./image-compress.js";
-import { registerClaudePeerTools } from "./claude-peer.js";
+import { claudeCodePresent, registerClaudePeerTools } from "./claude-peer.js";
 import { registerDshSessionTools } from "./dsh-sessions.js";
-import { NOTIFY_TOOL } from "./owner-notify.js";
+import { REPORT_TOOL, registerTaskTools, taskTable } from "./tasks.js";
+import { NOTIFY_TOOL, notifyOwner } from "./owner-notify.js";
+import { Onboarding, registerSetupGuideTool } from "./onboarding.js";
+import { registerVoiceSetupTools, type VoiceSetupDeps } from "./voice-setup.js";
 import { registerCodexPeerTools, type CodexPeer } from "./codex-peer.js";
 import { registerCalendarTools, type CalendarHelper, type OwnerAnswer } from "./mac-calendar.js";
 import { registerAlarmTools, type AlarmService } from "./mac-alarms.js";
@@ -41,6 +44,7 @@ import { markSessionCreated, wasSessionCreated } from "./state.js";
 import { PendingRegistry, type PendingAnswer } from "./pending.js";
 import { TypingIndicator } from "./typing.js";
 import { HOLD_MESSAGE, INCOMING_WAIT_MS, MAX_HOLDS, MAX_RESTARTS, TOGETHER_HINT, mayRestartTurn, shouldHoldReply } from "./coalesce.js";
+import { sendFailure, type TextDelivery } from "./send-outcome.js";
 import { Backlog, FILE_ATTEMPTS, digestChunks, dueStamp, fileLabel, isSendWindowClosed, occurrenceAt, quietTask, reminderFallbackText, scheduledReminders, type BacklogItem, type NewBacklogItem } from "./backlog.js";
 import type { FileUploadResult } from "./tool.js";
 
@@ -231,6 +235,8 @@ export class WechatBridge {
   private readonly unansweredReminders = new Map<string, { prompts: string[]; due?: string }>();
   /** Stops listening for the host taking reminders out of the inbox. */
   private offInboxClaimed: (() => void) | undefined;
+  /** The first-time setup guide (onboarding.ts). */
+  private readonly onboarding: Onboarding;
 
   constructor(ctx: Context, config: ClawbotConfig, sendText: SendTextFn, deps: BridgeDeps) {
     this.ctx = ctx;
@@ -239,6 +245,19 @@ export class WechatBridge {
     this.deps = deps;
     this.sessionId = SessionId(config.sessionId);
     this.backlog = deps.backlog ?? new Backlog();
+    this.onboarding = new Onboarding({
+      voice: { ctx: this.ctx, config: this.config },
+      config: this.config,
+      getAccount: () => deps.getAccount(),
+      activeSender: () => this.activeSender,
+      tellOwner: (text) => this.tellOwner(text),
+    });
+    // Stamped now, before any message arrives: a new pairing has no history yet, an existing owner does.
+    try {
+      this.onboarding.state();
+    } catch (err) {
+      logger.warn(`setup: could not read the setup state (${String(err).slice(0, 160)})`);
+    }
     try {
       const on = (ctx as unknown as { on?: (name: string, listener: (args: unknown) => void) => unknown }).on;
       const off = typeof on === "function" ? on.call(ctx, "agent/inbox/claimed", (args: unknown) => this.onInboxClaimed(args)) : undefined;
@@ -340,12 +359,13 @@ export class WechatBridge {
    * Send one text message to a WeChat user, serialized behind every other
    * outbound message so delivery order is preserved.
    */
-  sendTextTo(sender: string, text: string, opts?: { uncapped?: boolean; transient?: boolean }): boolean {
+  sendTextTo(sender: string, text: string, opts?: { uncapped?: boolean; transient?: boolean }): false | Promise<TextDelivery> {
     // Per-turn message cap (mirrors RULE B's "约 10 条"): beyond 10 messages
     // in one turn, drop extras and warn. Resets when a new turn starts
     // (drainQueue for WeChat turns, the schedule branch of onSessionEvent for
     // reminder turns). Returns false when the text was dropped, so a caller
-    // never reports a message as sent that never left.
+    // never reports a message as sent that never left; otherwise how the send
+    // went, once it has (send_wechat_text waits for it, issue #10). Never rejects.
     // `uncapped` is for a question the agent then blocks on: dropping that one
     // would leave the bot waiting for an answer to something nobody saw.
     if (!opts?.uncapped && this.turnMessageCount >= WechatBridge.MAX_TURN_MESSAGES) {
@@ -356,18 +376,26 @@ export class WechatBridge {
     this.answeredThisTurn = true;
     if (sender === this.deps.getAccount()?.userId) this.unansweredReminders.clear();
     const due = this.reminderDueAt ?? new Date().toISOString();
+    let settle: (d: TextDelivery) => void = () => {};
+    const delivery = new Promise<TextDelivery>((resolve) => { settle = resolve; });
     this.sendChain = this.sendChain.then(async () => {
       try {
         await this.sendText(sender, text);
+        settle({ ok: true });
         this.typing.noteDelivered(sender);
       } catch (err) {
         // `transient` lines (a question the bot waits on, an upload notice)
         // mean nothing later; everything else waits for the user's next message.
-        if (!opts?.transient && isSendWindowClosed(err)) this.keep(sender, { kind: "text", at: due, text });
-        else logger.error(`sendTextTo: failed to ${sender}: ${String(err)}`);
+        if (!opts?.transient && isSendWindowClosed(err)) {
+          this.keep(sender, { kind: "text", at: due, text });
+          settle({ ok: false, kept: true, reason: "微信现在不让 bot 主动发消息（对方一段时间没说话）" });
+        } else {
+          logger.error(`sendTextTo: failed to ${sender}: ${String(err)}`);
+          settle({ ok: false, kept: false, ...sendFailure(err) });
+        }
       }
     });
-    return true;
+    return delivery;
   }
 
   /** send_wechat_file hit WeChat's closed window: keep the file for later. */
@@ -657,6 +685,33 @@ export class WechatBridge {
       signal?.addEventListener("abort", withdraw, { once: true });
       this.deps.pending.push(entry);
     });
+  }
+
+  /**
+   * Tell the owner something outside any turn: the first-time checklist, the
+   * end of a download they asked for. Goes out like any notification (kept for
+   * the digest when WeChat will not take it now), with a copy in the
+   * conversation so the bot knows what they were told.
+   */
+  private async tellOwner(text: string): Promise<void> {
+    const outcome = await notifyOwner(
+      this.ctx,
+      { config: this.config, sendText: this.sendText, getAccount: () => this.deps.getAccount(), backlog: this.backlog },
+      { text, source: "DSH" },
+    );
+    if (!outcome.ok) throw new Error(outcome.message);
+  }
+
+  /** What the tools that set voice up need from here (voice-setup.ts). */
+  private voiceSetupDeps(): VoiceSetupDeps {
+    return {
+      ctx: this.ctx,
+      config: this.config,
+      getAccount: () => this.deps.getAccount(),
+      activeSender: () => this.activeSender,
+      askOwner: (question, signal) => this.askOwner(question, 600_000, signal),
+      tellOwner: (text) => this.tellOwner(text),
+    };
   }
 
   /**
@@ -1608,6 +1663,8 @@ export class WechatBridge {
         this.idleCompact.noteIdle();
         // Answered: now what WeChat would not take before (after the reply on the chain).
         this.deliverBacklog(first.sender);
+        // …and, the first time a new owner has been answered, the setup checklist.
+        void this.onboarding.afterReply(first.sender).catch(() => undefined);
       }
     }
     this.currentSender = undefined;
@@ -1627,6 +1684,32 @@ export class WechatBridge {
   onSessionEvent(session: Session, event: SessionEvent): void {
     if (session.id !== this.sessionId) return;
     logger.debug(`sessionEvent: type=${event.type} seq=${event.seq}`);
+    // Follow a model picked in the web UI. `installModelSelection()` snapshots
+    // `current` per step, so a ref that is written only at install pins the agent
+    // to its creation-time route: the picker appends `model/selection` and the
+    // global default, but neither of those writes the ref. Mirroring the session's
+    // own choice keeps the ref in step with it, so the next request (and the
+    // request header that later readers use) follows the pick.
+    // `model/selection` is declared by the agent package rather than by the
+    // session's own event union, so compare it as a plain string.
+    // Only when the plugin's settings pin no model: a pinned model is the bot's
+    // model whatever the web UI picks (the branch further down records it again).
+    // On DSH 0.2.2 the ref is also what installSelection() writes back into the
+    // session on every WeChat message, so without this the pick lasted only
+    // until the next message.
+    if ((event.type as string) === "model/selection" && this.config.model === undefined) {
+      const chosen = event.data as unknown as Partial<ModelSelection> | undefined;
+      const have = this.selectionRef.current;
+      if (chosen?.provider && chosen.model && (have?.provider !== chosen.provider || have?.model !== chosen.model
+        || (have?.reasoningEffort ?? undefined) !== (chosen.reasoningEffort ?? undefined))) {
+        this.selectionRef.current = {
+          provider: chosen.provider,
+          model: chosen.model,
+          ...(chosen.reasoningEffort === undefined ? {} : { reasoningEffort: chosen.reasoningEffort }),
+        };
+        logger.info(`sessionEvent: session picked ${chosen.provider}/${chosen.model} (next request)`);
+      }
+    }
     // Turns the worker drives stop the indicator themselves; this covers
     // reminder turns and messages steered into a turn someone else started.
     if (event.type === "assistant/message") {
@@ -1861,11 +1944,37 @@ export class WechatBridge {
       });
       // Visibility into the user's Claude Code sessions, so a WeChat message can
       // ask "what is Claude doing" or redirect a coding session the user is not
-      // sitting in front of. restrictTools below is a DENY list, so these three
-      // are visible without needing to be named there.
-      registerClaudePeerTools(agentCtx, this.config);
+      // sitting in front of. Only when Claude Code is on this computer (and the
+      // switch is not off): every registered tool rides along on every request.
+      // restrictTools further down is a DENY list, so these three are visible
+      // without being named there.
+      const claude = this.config.claudePeer !== false && claudeCodePresent();
+      if (claude) registerClaudePeerTools(agentCtx, this.config);
       // The same for the owner's other DSH conversations, in any folder.
       registerDshSessionTools(agentCtx, this.ctx, this.config.sessionId);
+      // Getting set up: the first-time checklist, and switching DSH's speech recognition on at the owner's word.
+      try {
+        registerVoiceSetupTools(agentCtx, this.voiceSetupDeps());
+        registerSetupGuideTool(agentCtx, this.onboarding, {
+          getAccount: () => this.deps.getAccount(),
+          activeSender: () => this.activeSender,
+        });
+      } catch (err) {
+        logger.warn(`ensureTools: the setup tools did not register (the rest did): ${String(err).slice(0, 200)}`);
+      }
+      // 派活 (tasks.ts): give work to a new DSH conversation of its own and follow it.
+      // On its own: a failure here loses only these tools, never the ones that reach WeChat.
+      try {
+        registerTaskTools(agentCtx, {
+          ctx: this.ctx,
+          config: this.config,
+          getAccount: this.deps.getAccount,
+          activeSender: () => this.activeSender,
+          table: () => taskTable(),
+        });
+      } catch (err) {
+        logger.warn(`ensureTools: the task tools did not register (the rest did): ${String(err).slice(0, 200)}`);
+      }
       // Codex tools only when the owner switched them on: every registered tool
       // rides along on every request. codexPeer is a cold field, so a flip
       // restarts the listener and lands here again with the new value.
@@ -1902,7 +2011,7 @@ export class WechatBridge {
       const offLate = registerLateScheduleNotes(target, (id) => this.isWechatSession(id), (text) => wechatUserMessage([{ type: "text", text }]));
       if (typeof offLate === "function") this.toolDisposers.push(offLate as () => void);
       this.toolsRegistered = true;
-      logger.info(`ensureTools: WeChat tools registered (Codex tools ${codex ? "on" : "off"}, calendar tools ${calendar ? "on" : "off"})`);
+      logger.info(`ensureTools: WeChat tools registered (Claude tools ${claude ? "on" : this.config.claudePeer === false ? "off" : "off: no Claude Code on this computer"}, Codex tools ${codex ? "on" : "off"}, calendar tools ${calendar ? "on" : "off"})`);
     } catch (err) {
       // Undo the half that did register, so the retry starts clean.
       this.releaseTools();
@@ -1940,6 +2049,8 @@ export class WechatBridge {
       // Global, for the OTHER conversations (owner-notify.ts); this one has
       // send_wechat_text, and two ways to reach the owner would double-send.
       NOTIFY_TOOL,
+      // Global too, for the conversations dispatch_task starts (tasks.ts).
+      REPORT_TOOL,
       "send_message",
       "subagent_fork",
       "list_agents",

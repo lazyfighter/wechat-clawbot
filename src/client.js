@@ -80,6 +80,7 @@ window.__ModuleLoader__.load({
     const PERMISSIONS_URL = "/plugins/clawbot/permissions";
     const PERMISSIONS_SETTINGS_URL = "/plugins/clawbot/permissions/open-settings";
     const PERMISSIONS_REVEAL_URL = "/plugins/clawbot/permissions/reveal";
+    const PERMISSIONS_RELAUNCH_URL = "/plugins/clawbot/permissions/relaunch";
 
     const cls = (n) => `clawbot-${n}`;
     const S = {
@@ -416,6 +417,29 @@ window.__ModuleLoader__.load({
      * waits for someone to click. System Settings' words are quoted as they read
      * in Chinese (「完全磁盘访问权限」, 「以后」).
      */
+    /**
+     * Full Disk Access reaches a running process only once it starts again, so a DSH started
+     * before the grant needs one restart — and the right one: DSH run by launchd is held against
+     * DeepSeek Harness.app too, yet quitting the desktop app leaves it running as it was.
+     */
+    function restartHint(p) {
+      const r = p.relaunch || { kind: "other" };
+      const l = p.launcher || { kind: "unknown" };
+      if (r.kind === "launchd") {
+        return `DSH 是在开之前启动的，它自己的读文件工具要重启一次 DSH 才用得上（bot 跑的命令已经可以了）。`
+          + `这个 DSH 是后台服务（launchd 的 ${r.label}），退出再打开 DSH 桌面版不会重启它：点下面「重启 DSH」，`
+          + `网页会断开几秒，之后刷新这一页（也可以在终端运行 ${r.command}）`;
+      }
+      const how = r.kind === "desktop"
+        ? "退出 DSH 桌面版（⌘Q）再打开"
+        : l.kind === "app" && /小鲸鱼|Whale/i.test(`${l.name} ${l.file || ""}`)
+          ? "在小鲸鱼的面板里点「重启服务」"
+          : l.kind === "app" && l.dsh !== true
+            ? `在${starterName(l) || "启动它的程序"}里停掉 DSH（Ctrl+C）再运行一次`
+            : "停掉 DSH 再启动一次";
+      return `DSH 是在开之前启动的，它自己的读文件工具要重启一次 DSH 才用得上（bot 跑的命令已经可以了）：${how}`;
+    }
+
     function permissionHint(p, here) {
       if (p === null) return "读取中…";
       if (p.unreachable === true) return unreachableText(p);
@@ -443,7 +467,7 @@ window.__ModuleLoader__.load({
       const unstable = who !== null && unsigned ? `${who}没有正式签名：它每更新一次，macOS 就当它是新程序，要回这里再开一次` : null;
       if (p.fullDisk === "granted") {
         const lines = [`完全磁盘访问权限已开${who ? `（开给了${who}）` : ""}：bot 读下载、桌面、文稿、照片图库都不会再弹窗`];
-        if (p.fullDiskHere === "denied") lines.push("DSH 是在开之前启动的，它自己的读文件工具要重启一次 DSH 才用得上（bot 跑的命令已经可以了）");
+        if (p.fullDiskHere === "denied") lines.push(restartHint(p));
         if (unstable) lines.push(unstable);
         return lines.join("。");
       }
@@ -594,7 +618,7 @@ window.__ModuleLoader__.load({
         const next = (d, retry) => {
           if (!alive || !open) return;
           if (timer !== null) clearTimeout(timer);
-          if (d !== null) waiting = d.platform === "darwin" && d.fullDisk !== "granted";
+          if (d !== null) waiting = d.platform === "darwin" && (d.fullDisk !== "granted" || d.fullDiskHere === "denied");
           timer = setTimeout(tick, retry ? 5000 : waiting ? 4000 : 60000);
         };
         const tick = () => {
@@ -609,7 +633,7 @@ window.__ModuleLoader__.load({
               if (!fresh()) return;
               setPerm(d);
               // Done once it is there: what a button said is about the way there.
-              if (d.platform === "darwin" && d.fullDisk === "granted") setPermAction((a) => (a && !a.busy ? null : a));
+              if (d.platform === "darwin" && d.fullDisk === "granted" && d.fullDiskHere !== "denied") setPermAction((a) => (a && !a.busy ? null : a));
               next(d);
             })
             .catch((e) => {
@@ -655,6 +679,14 @@ window.__ModuleLoader__.load({
       const models = (provider && provider.models) || [];
       const model = models.find((m) => m.id === v.model);
       const efforts = (model && model.efforts) || [];
+      // 派活 (dispatch_task) starts each task conversation on this model unless the
+      // owner names another for that task; empty = the web UI's default model. One select over every
+      // provider's models (a model id may hold a slash, so the value is the JSON pair).
+      const taskPair = (p, m) => JSON.stringify([p, m]);
+      const taskPicked = v.taskProvider && v.taskModel ? taskPair(v.taskProvider, v.taskModel) : "";
+      const taskProviderRow = providers.find((p) => p.id === v.taskProvider);
+      const taskModelRow = taskProviderRow ? (taskProviderRow.models || []).find((m) => m.id === v.taskModel) : undefined;
+      const taskEfforts = (taskModelRow && taskModelRow.efforts) || [];
 
       const openMemory = async () => {
         if (memoryOpen === "opening") return;
@@ -729,6 +761,13 @@ window.__ModuleLoader__.load({
             onClick: () => pressPermission(PERMISSIONS_REVEAL_URL, `已在访达中选中「${short}」，把它拖进列表就行`),
           }, `在访达中显示「${short}」`));
         }
+      }
+      if (perm !== null && perm.platform === "darwin" && perm.fullDisk === "granted" && perm.fullDiskHere === "denied"
+        && perm.relaunch && perm.relaunch.kind === "launchd") {
+        permButtons.push(h("button", {
+          key: "relaunch", type: "button", className: S.button, disabled: permBusy,
+          onClick: () => pressPermission(PERMISSIONS_RELAUNCH_URL, "正在重启 DSH，几秒后刷新这一页"),
+        }, "重启 DSH"));
       }
       if (perm !== null && perm.platform === "win32" && perm.folderGuard === "on") {
         permButtons.push(h("button", {
@@ -841,6 +880,57 @@ window.__ModuleLoader__.load({
           ),
         }),
         Field({
+          label: "派活默认模型",
+          hint: catalogue === null
+            ? "读取模型清单…"
+            : "派活开新会话时用这个；派活时你说了别的模型，就用你说的那个。留空 = 网页的默认模型",
+          overridden: isSet("taskProvider") || isSet("taskModel"), disabled,
+          onReset: () => { clear("taskProvider"); clear("taskModel"); clear("taskEffort"); },
+          control: h(
+            "select",
+            {
+              className: S.input,
+              disabled: disabled || catalogue === null,
+              value: taskPicked,
+              onChange: (e) => {
+                // The depths belong to the model: a new model starts on its own default.
+                clear("taskEffort");
+                if (e.target.value === "") { clear("taskProvider"); clear("taskModel"); return; }
+                const pair = JSON.parse(e.target.value);
+                set("taskProvider", pair[0]);
+                set("taskModel", pair[1]);
+              },
+            },
+            h("option", { key: "default", value: "" }, "网页的默认模型"),
+            taskPicked !== "" && taskModelRow === undefined
+              ? h("option", { key: "unlisted", value: taskPicked }, `${v.taskProvider}/${v.taskModel}（不在模型清单里）`)
+              : null,
+            providers.map((p) => h(
+              "optgroup",
+              { key: p.id, label: `${p.name}（${p.id}）` },
+              (p.models || []).map((m) => h("option", { key: m.id, value: taskPair(p.id, m.id) }, m.name === m.id ? m.id : `${m.name}（${m.id}）`)),
+            )),
+          ),
+        }),
+        Field({
+          label: "派活思考等级",
+          hint: taskModelRow === undefined
+            ? "先选派活默认模型"
+            : taskEfforts.length === 0
+              ? "这个模型没有思考等级可选"
+              : `留空 = 用该模型默认${taskModelRow.defaultEffort ? `（${taskModelRow.defaultEffort}）` : ""}`,
+          overridden: isSet("taskEffort"), disabled,
+          onReset: () => clear("taskEffort"),
+          control: select(
+            v.taskEffort || "",
+            (next) => { if (next === "") clear("taskEffort"); else set("taskEffort", next); },
+            [["", "用模型默认"]]
+              .concat(v.taskEffort && !taskEfforts.some((e) => e.id === v.taskEffort) ? [[v.taskEffort, `${v.taskEffort}（不在这个模型的档位里）`]] : [])
+              .concat(taskEfforts.map((e) => [e.id, e.name === e.id ? e.id : `${e.name}（${e.id}）`])),
+            taskEfforts.length === 0 && !v.taskEffort,
+          ),
+        }),
+        Field({
           label: "把图片直接给模型看",
           hint: "模型支持时最快。关掉会退回让它用视觉工具读路径，每张图多花约 40 秒",
           overridden: isSet("attachImages"), disabled,
@@ -849,6 +939,17 @@ window.__ModuleLoader__.load({
             on: v.attachImages !== false, disabled,
             label: "把图片直接给模型看",
             onChange: (next) => set("attachImages", next),
+          }),
+        }),
+        Field({
+          label: "语音没带文字时在本机转写",
+          hint: "微信一般会把语音转成文字一起发来。哪次没带，就在这台电脑上转：先用 DSH 自带的「语音输入」（在左边「插件」里打开，各平台都能用），它没开时 Mac（macOS 26 及以上）用系统自带的听写。语音不出这台电脑。关掉则这种语音只回一句「听不了」",
+          overridden: isSet("voiceTranscribe"), disabled,
+          onReset: () => clear("voiceTranscribe"),
+          inline: h(Switch, {
+            on: v.voiceTranscribe !== false, disabled,
+            label: "语音没带文字时在本机转写",
+            onChange: (next) => set("voiceTranscribe", next),
           }),
         }),
         Field({
@@ -975,6 +1076,17 @@ window.__ModuleLoader__.load({
               const ids = String(e.target.value).split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
               if (ids.length === 0) clear("allowFrom"); else set("allowFrom", ids);
             },
+          }),
+        }),
+        Field({
+          label: "Claude Code 会话联动",
+          hint: "默认开:这台电脑上有 Claude Code 时,bot 可以查看 Claude Code 会话、读取和转发消息,每次请求多带 3 个工具(约 1.5k token);"
+            + "没装 Claude Code 就不带。关掉就一直不带。改动会重启微信监听",
+          overridden: isSet("claudePeer"), disabled,
+          onReset: () => clear("claudePeer"),
+          inline: h(Switch, {
+            label: "Claude Code 会话联动", on: v.claudePeer !== false, disabled,
+            onChange: (next) => set("claudePeer", next),
           }),
         }),
         Field({

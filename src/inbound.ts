@@ -7,7 +7,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import type { MessageItem, WeixinMessage } from "./ilink/api/types.js";
+import type { MessageItem, RefMessage, WeixinMessage } from "./ilink/api/types.js";
 import { MessageItemType } from "./ilink/api/types.js";
 import { resolveStateDir } from "./ilink/storage/state-dir.js";
 import { downloadMediaFromItem } from "./inbound-media.js";
@@ -19,6 +19,7 @@ import type { WorkspaceSessions } from "./workspace-sessions.js";
 import { PendingRegistry } from "./pending.js";
 import { loadContextToken, saveContextToken } from "./state.js";
 import { logger } from "./ilink/util/logger.js";
+import { sharedSpeechHelper, transcribeVoiceItem, voiceLacksTranscript, voiceNotice, type HostSpeech, type VoiceOutcome } from "./voice.js";
 
 function isMediaItem(item: MessageItem | undefined): boolean {
   return (
@@ -90,6 +91,69 @@ export function hasNonTextItem(msg: WeixinMessage): boolean {
 }
 
 /**
+ * What to tell the sender about a message nothing could be read from, by what
+ * the message actually was. (Every such message used to be called a video,
+ * a voice message without its transcript included.)
+ */
+export function unreadableNotice(msg: WeixinMessage, voice?: VoiceOutcome): string | null {
+  const types = new Set((msg.item_list ?? []).map((item) => item.type));
+  if (types.has(MessageItemType.VOICE)) return voiceNotice(voice);
+  if (types.has(MessageItemType.VIDEO)) return "[DSH] 收到视频消息，暂不支持处理。";
+  if (types.has(MessageItemType.IMAGE)) return "[DSH] 收到一张图片，但没能下载下来，麻烦再发一次。";
+  if (types.has(MessageItemType.FILE)) return "[DSH] 收到一个文件，但没能下载下来，麻烦再发一次。";
+  if (hasNonTextItem(msg)) return "[DSH] 收到一条我还处理不了的消息（不是文字、图片、文件或语音）。";
+  return null;
+}
+
+/**
+ * What a voice item carried, without the audio or the words: enough to tell
+ * "WeChat sent no transcript" from "the transcript moved somewhere new".
+ */
+/** A quoted message in the raw log, without its content (see InboundRouter.handle). */
+function refShape(ref: RefMessage): Record<string, unknown> {
+  const item = ref.message_item;
+  return {
+    keys: Object.keys(ref).sort(),
+    titleChars: typeof ref.title === "string" ? [...ref.title].length : null,
+    item: item ? { type: item.type ?? null, keys: Object.keys(item).sort() } : null,
+  };
+}
+
+let rawLogTightened = false;
+
+/**
+ * Make the raw log and its rotated copies 0600, once per process: files written
+ * before 1.4.1 were 0644 (`mode` on append only applies to a new file).
+ */
+function tightenRawLog(rawPath: string): void {
+  if (rawLogTightened) return;
+  rawLogTightened = true;
+  for (const file of [rawPath, `${rawPath}.1`, `${rawPath}.2`, `${rawPath}.3`]) {
+    try {
+      fs.chmodSync(file, 0o600);
+    } catch {
+      // missing, or not ours to change
+    }
+  }
+}
+
+function voiceShape(item: MessageItem): Record<string, unknown> {
+  const voice = item.voice_item;
+  return {
+    itemKeys: Object.keys(item).sort(),
+    keys: Object.keys(voice ?? {}).sort(),
+    textChars: typeof voice?.text === "string" ? [...voice.text].length : null,
+    playtime: voice?.playtime ?? null,
+    encodeType: voice?.encode_type ?? null,
+    sampleRate: voice?.sample_rate ?? null,
+    media: voice?.media
+      ? { query: !!voice.media.encrypt_query_param, url: !!voice.media.full_url, key: !!voice.media.aes_key }
+      : null,
+    completed: item.is_completed ?? null,
+  };
+}
+
+/**
  * Resolve the quoted (引用) content of an inbound message. The wire only
  * carries the quoted message's id and creation time; the content comes from
  * the local quote-history registry, with a timestamp fallback over the
@@ -126,6 +190,7 @@ export class InboundRouter {
   private readonly sendText: (to: string, text: string) => Promise<void>;
   /** `@助理-<workspace>` routing; absent in compositions without one. */
   private readonly workspaces: WorkspaceSessions | undefined;
+  private readonly transcribeVoice: (item: MessageItem) => Promise<VoiceOutcome>;
 
   constructor(deps: {
     config: ClawbotConfig;
@@ -134,6 +199,10 @@ export class InboundRouter {
     pending: PendingRegistry;
     sendText: (to: string, text: string) => Promise<void>;
     workspaces?: WorkspaceSessions;
+    /** DSH's own speech recognition, when the owner has it switched on (looked up per message). */
+    hostSpeech?: () => HostSpeech | undefined;
+    /** Tests stand in for the speech models. */
+    transcribeVoice?: (item: MessageItem) => Promise<VoiceOutcome>;
   }) {
     this.config = deps.config;
     this.account = deps.account;
@@ -141,6 +210,12 @@ export class InboundRouter {
     this.pending = deps.pending;
     this.sendText = deps.sendText;
     this.workspaces = deps.workspaces;
+    this.transcribeVoice = deps.transcribeVoice ?? ((item) => transcribeVoiceItem(item, {
+      cdnBaseUrl: this.account.cdnBaseUrl,
+      language: this.config.voiceLanguage || "zh-CN",
+      helper: sharedSpeechHelper(),
+      ...(deps.hostSpeech === undefined ? {} : { hostSpeech: deps.hostSpeech }),
+    }));
   }
 
   /** Whether a sender may talk to the agent. */
@@ -154,9 +229,14 @@ export class InboundRouter {
 
   /** Handle one inbound message from the monitor. */
   async handle(msg: WeixinMessage): Promise<void> {
-    // Debug: record the raw item structure (types + ref fields) to a file so
-    // quote handling can be diagnosed without access to the GUI terminal.
-    // Rotates at 5MB, keeping 3 old files, to bound disk use and privacy.
+    // Record the structure of every inbound message (item types, quote and voice
+    // fields, lengths) so quote handling and WeChat's format changes can be
+    // diagnosed without the GUI terminal — the 2026-11 voice format was found
+    // this way. The content stays out of it: before 1.4.1 every row carried the
+    // message text and the quoted content, so a normal install kept a plaintext
+    // copy of the owner's WeChat chats here (PR 4). Only at logLevel debug does a
+    // row carry the text and the quote as they came. 0600; rotates at 5MB,
+    // keeping 3 old files.
     try {
       const rawPath = path.join(resolveStateDir(), "inbound-raw.jsonl");
       try {
@@ -174,22 +254,29 @@ export class InboundRouter {
       } catch {
         // fresh file / stat race: proceed
       }
+      const debug = this.config.logLevel === "debug";
       fs.appendFileSync(
         rawPath,
         JSON.stringify({
           t: Date.now(),
           seq: msg.seq,
           msgType: msg.message_type,
+          msgState: msg.message_state ?? null,
           msgId: msg.message_id,
           clientId: msg.client_id,
           items: (msg.item_list ?? []).map((i) => ({
             type: i.type,
-            text: i.text_item?.text ?? null,
+            ...(debug
+              ? { text: i.text_item?.text ?? null }
+              : { textChars: typeof i.text_item?.text === "string" ? [...i.text_item.text].length : null }),
             hasRef: !!i.ref_msg,
-            ref: i.ref_msg ?? null,
+            ref: i.ref_msg ? (debug ? i.ref_msg : refShape(i.ref_msg)) : null,
+            ...(i.type === MessageItemType.VOICE ? { voice: voiceShape(i) } : {}),
           })),
         }) + "\n",
+        { mode: 0o600 },
       );
+      tightenRawLog(rawPath);
     } catch {
       // ignore logging failures
     }
@@ -211,18 +298,48 @@ export class InboundRouter {
       return;
     }
 
-    // Until it is handed to the bridge (an image may take seconds to download),
-    // the bot's reply tools give it a moment to arrive (see coalesce.ts).
+    // Until it is handed to the bridge (an image may take seconds to download,
+    // a voice message a moment to transcribe), the bot's reply tools give it a
+    // moment to arrive (see coalesce.ts).
     this.bridge.noteIncoming(sender, 1);
     try {
-      await this.route(msg, sender);
+      const voice = await this.fillVoiceTranscripts(msg);
+      await this.route(msg, sender, voice);
     } finally {
       this.bridge.noteIncoming(sender, -1);
     }
   }
 
+  /**
+   * A voice message WeChat sent without its transcript: make one on this
+   * machine and put it where WeChat's would have been, so everything after —
+   * a pending question, the agent — reads the message the way it reads any
+   * voice message. Returns what became of the first such item
+   * (the reply to an unreadable message is about that one); undefined when the
+   * message has none.
+   */
+  private async fillVoiceTranscripts(msg: WeixinMessage): Promise<VoiceOutcome | undefined> {
+    let first: VoiceOutcome | undefined;
+    for (const item of msg.item_list ?? []) {
+      if (!voiceLacksTranscript(item)) continue;
+      let outcome: VoiceOutcome;
+      if (this.config.voiceTranscribe === false) {
+        outcome = { ok: false, reason: "off" };
+      } else {
+        try {
+          outcome = await this.transcribeVoice(item);
+        } catch (err) {
+          outcome = { ok: false, reason: "failed", detail: String((err as Error).message ?? err).slice(0, 200) };
+        }
+      }
+      if (outcome.ok) item.voice_item = { ...item.voice_item, text: outcome.text };
+      first ??= outcome;
+    }
+    return first;
+  }
+
   /** Everything after the sender is known and allowed. */
-  private async route(msg: WeixinMessage, sender: string): Promise<void> {
+  private async route(msg: WeixinMessage, sender: string, voice?: VoiceOutcome): Promise<void> {
     const plainText = extractPlainText(msg);
     const body = bodyFromItemList(msg.item_list);
     const quotePrefix = buildQuotePrefix(msg, this.bridge);
@@ -289,13 +406,15 @@ export class InboundRouter {
     }
 
     if (!body && !mediaNote) {
-      if (hasNonTextItem(msg)) {
-        await this.sendText(
-          sender,
-          "[DSH] 收到视频消息，暂不支持处理。",
-        ).catch(() => {});
-      }
+      const notice = unreadableNotice(msg, voice);
+      if (notice !== null) await this.sendText(sender, notice).catch(() => {});
       return;
+    }
+    // WeChat's own transcript is good enough to pass as typed text. This
+    // machine's is rougher (names and English words above all), and the agent
+    // reads it better knowing where it came from.
+    if (voice?.ok === true) {
+      mediaNote += "\n（这条是语音，文字是电脑转写的，可能有错字；拿不准的词按上下文理解。）";
     }
 
     // Record this inbound message so future quotes of it can be resolved.

@@ -124,7 +124,9 @@ function check(name, ok, detail) {
   // absence, which is the check working: a field can only be called hot if some
   // file here reads it live.
   const sources = ["src/index.ts", "src/bridge.ts", "src/inbound.ts", "src/tool.ts", "src/approvals.ts",
-    "src/prompt.ts", "src/mcp-route.ts", "src/claude-peer.ts", "src/codex-peer.ts", "src/mac-calendar.ts"]
+    "src/prompt.ts", "src/mcp-route.ts", "src/claude-peer.ts", "src/codex-peer.ts", "src/mac-calendar.ts",
+    // tasks.ts (11-21): dispatch_task reads taskProvider / taskModel / taskEffort at each dispatch.
+    "src/tasks.ts"]
     .filter((f) => existsSync(join(ROOT, f)))
     .map((f) => readFileSync(join(ROOT, f), "utf-8")).join("\n");
   for (const field of HOT_FIELDS) {
@@ -340,6 +342,28 @@ function check(name, ok, detail) {
     /not_future/.test(prompt) && /不要把它转述成/.test(prompt));
   check("rule G5 warns that scheduledAt comes back in UTC",
     /scheduledAt/.test(prompt) && /UTC/.test(prompt));
+
+  // DSH 0.2.2 renamed the tools and rebuilt the parameters; the guidance has to
+  // follow the Host the plugin runs on, not the one it was written against.
+  const modern = buildWechatSystemPrompt(false, 2, "wechat-main");
+  check("0.2.2 guidance teaches the two-line rrule form",
+    /DTSTART;TZID=时区:YYYYMMDDTHHMMSS/.test(modern) && /RRULE:FREQ=DAILY;COUNT=1/.test(modern) && /RRULE:FREQ=WEEKLY;BYDAY=MO,WE,FR/.test(modern));
+  check("0.2.2 guidance requires target this_session, for reminders and tasks",
+    (modern.match(/target 填 "this_session"|target 照样填 "this_session"/g) ?? []).length === 2);
+  check("0.2.2 guidance reads scheduledAtLocal (no weekday in it) instead of the UTC scheduledAt",
+    /scheduledAtLocal` 是本地时间\(如 2026-11-27T15:00:00-05:00,不带星期\)/.test(modern) && !/填 `at` 的日期/.test(modern)
+      && !/after_seconds/.test(modern) && !/"当前时刻"/.test(modern.slice(modern.indexOf("G5 — "), modern.indexOf("G6 — "))));
+  check("0.2.2 guidance: the list covers all of DSH, this session's reminders are the ones targeting it, schedule_edit changes them",
+    /schedule_edit\(action "delete"\)/.test(modern) && /target\.sessionId 是 `wechat-main` 的才是这个微信对话里的提醒/.test(modern)
+      && /别的会话的任务,用户明确问起或要你改时才看、才动/.test(modern));
+  {
+    const g5 = (text) => text.slice(text.indexOf("G5 — "), text.indexOf("G6 — "));
+    const item = (text, n) => g5(text).split("\n").find((line) => line.startsWith(`${n}. `));
+    check("0.2.2 guidance keeps the confirmation and delivery rules (items 4, 5) word for word",
+      item(modern, 4) === item(prompt, 4) && item(modern, 5) === item(prompt, 5) && item(modern, 4)?.includes("绝对日期+星期"));
+  }
+  check("0.2.1 guidance keeps the selector-based form",
+    /填 `at` 的日期/.test(prompt) && /after_seconds/.test(prompt) && !/RRULE:FREQ=DAILY;COUNT=1/.test(prompt));
 }
 
 // ------------------------------------------------------- inbound marker format
@@ -465,7 +489,8 @@ function check(name, ok, detail) {
     `mode ${(statSync(tokenFile).mode & 0o777).toString(8)}`);
   check("a second call returns the same token", ensureMcpToken() === minted);
   unlinkSync(tokenFile);
-  delete process.env.CLAWBOT_STATE_DIR;
+  // Back to the suite's own state folder — never unset: what follows would read and write the real one.
+  process.env.CLAWBOT_STATE_DIR = STATE;
 }
 
 // ------------------------------------------------------- reset script hygiene
@@ -817,50 +842,122 @@ function check(name, ok, detail) {
   const plan = M.planLegacyMigration(active, [], new Set(), NOW);
   const by = Object.fromEntries(plan.map((step) => [step.legacy.id, step]));
   check("future one-shot is recreated at the same instant",
-    by["schedule-1"]?.action === "create" && by["schedule-1"].request.at === "2026-01-11T14:00:00.000Z"
-      && by["schedule-1"].request.title === "交房租");
+    by["schedule-1"]?.action === "create" && by["schedule-1"].timing.kind === "at"
+      && by["schedule-1"].timing.at === "2026-01-11T14:00:00.000Z"
+      && by["schedule-1"].title === "交房租");
   check("one-shot that came due within a day is delivered late, like rc.1's catch-up",
-    by["schedule-3"]?.action === "create" && by["schedule-3"].request.after_seconds === 60);
+    by["schedule-3"]?.action === "create" && by["schedule-3"].timing.kind === "after"
+      && by["schedule-3"].timing.after_seconds === 60);
   check("one-shot overdue by more than a day is skipped, not fired",
     by["schedule-4"]?.action === "skip");
   check("every reminder is recreated with its interval",
-    by["schedule-6"]?.action === "create" && by["schedule-6"].request.every_seconds === 3600);
-  check("a request never carries more than one timing selector",
-    plan.filter((s) => s.action === "create").every((s) =>
-      ["at", "after_seconds", "every_seconds"].filter((k) => k in s.request).length === 1));
+    by["schedule-6"]?.action === "create" && by["schedule-6"].timing.kind === "every"
+      && by["schedule-6"].timing.every_seconds === 3600);
+  check("a create step carries a typed timing kind, not flat selectors",
+    plan.filter((s) => s.action === "create").every((s) => typeof s.timing.kind === "string"));
   const again = M.planLegacyMigration(active,
     [{ prompt: "提醒:交房租", scheduledAt: "2026-01-11T14:00:00.000Z" }], new Set(["schedule-3"]), NOW);
   check("already-handled ids and hand-made duplicates are not created again",
     !again.some((s) => s.legacy.id === "schedule-3")
       && again.find((s) => s.legacy.id === "schedule-1")?.action === "present");
 
-  check("rc.1 composition (no schedule service) is never mistaken for rc.2",
-    !M.isHostSchedule(undefined) && !M.isHostSchedule({ create() {} }));
+  check("a Host without a schedule service is never mistaken for one",
+    M.resolveHostSchedule(undefined) === undefined && M.resolveHostSchedule({ create() {} }) === undefined);
+  check("pre-0.2.2's service resolves to generation 1",
+    M.resolveHostSchedule({ create() {}, list() {}, catalog() {} })?.generation === 1);
+  check("0.2.2's service is recognised by edit/view",
+    M.resolveHostSchedule({ create() {}, list() {}, catalog() {}, edit() {}, view() {} })?.generation === 2);
 
-  // End to end against a fake host service: once, and only once.
-  const made = [];
-  const fake = {
-    async create(sessionId, request) {
-      made.push({ sessionId, request });
-      return { id: `schedule-host-${made.length}`, scheduledAt: request.at ?? "2026-01-10T12:01:00.000Z" };
-    },
-    async list() { return []; },
-    async catalog() { return []; },
-  };
-  check("fake host service passes the rc.2 shape check", M.isHostSchedule(fake));
   const dir = join(tmpdir(), `clawbot-migrate-${process.pid}`);
   rmSync(dir, { recursive: true, force: true });
   const markerPath = join(dir, "schedule-migration.json");
-  const first = await M.migrateLegacyReminders({ schedule: fake, sessionId: "wechat-test", events, markerPath, now: () => NOW });
-  check("first start recreates the three live reminders in their own session",
-    first.created.length === 3 && made.every((m) => m.sessionId === "wechat-test"),
+
+  // 0.1.7-rc.2 … 0.2.1: create(sessionId, request) over a Session-scoped list.
+  const madeV1 = [];
+  const hostV1 = M.resolveHostSchedule({
+    async create(sessionId, request) {
+      madeV1.push({ sessionId, request });
+      return { id: `schedule-host-${madeV1.length}`, scheduledAt: request.at ?? "2026-01-10T12:01:00.000Z" };
+    },
+    async list() { return []; },
+    async catalog() { return []; },
+  });
+  const first = await M.migrateLegacyReminders({ schedule: hostV1, sessionId: "wechat-test", events, markerPath, now: () => NOW });
+  check("old Host: first start recreates the three live reminders in their own session",
+    first.created.length === 3 && madeV1.every((m) => m.sessionId === "wechat-test")
+      && madeV1.some((m) => m.request.at === "2026-01-11T14:00:00.000Z")
+      && madeV1.some((m) => m.request.every_seconds === 3600),
     JSON.stringify(first));
-  const second = await M.migrateLegacyReminders({ schedule: fake, sessionId: "wechat-test", events, markerPath, now: () => NOW });
-  check("second start creates nothing (marker file)", made.length === 3 && second.created.length === 0,
-    JSON.stringify(second));
+  const second = await M.migrateLegacyReminders({ schedule: hostV1, sessionId: "wechat-test", events, markerPath, now: () => NOW });
+  check("old Host: second start creates nothing (marker file)",
+    madeV1.length === 3 && second.created.length === 0, JSON.stringify(second));
   const marker = JSON.parse(readFileSync(markerPath, "utf-8"));
   check("marker keeps the skip reason for the stale one",
     marker.sessions["wechat-test"]["schedule-4"]?.status === "skipped");
+
+  // 0.2.2+: create(request, actorSessionId) with timing/target over a Host-wide list.
+  rmSync(dir, { recursive: true, force: true });
+  const markerV2 = join(dir, "schedule-migration.json");
+  const madeV2 = [];
+  const seenListV2 = [];
+  const hostV2 = M.resolveHostSchedule({
+    async create(request, actorSessionId) {
+      madeV2.push({ request, actorSessionId });
+      return { id: `schedule-v2-${madeV2.length}`, scheduledAt: request.timing.at ?? "2026-01-10T12:01:00.000Z" };
+    },
+    async list(request) {
+      seenListV2.push(request);
+      return {
+        items: [{
+          prompt: "提醒:交房租",
+          scheduledAt: "2026-01-11T14:00:00.000Z",
+          target: { kind: "session", sessionId: "other-session" },
+        }],
+        total: 1,
+      };
+    },
+    async catalog() { return []; },
+    async edit() { return {}; },
+    async view() { return {}; },
+  });
+  const migrated = await M.migrateLegacyReminders({ schedule: hostV2, sessionId: "wechat-test", events, markerPath: markerV2, now: () => NOW });
+  check("0.2.2: a task belonging to another Session is neither deduped nor touched",
+    migrated.created.length === 3 && migrated.present.length === 0, JSON.stringify(migrated));
+  check("0.2.2: create receives typed timing, this Session target and the acting Session",
+    madeV2.length === 3 && madeV2.every((m) => m.actorSessionId === "wechat-test"
+      && m.request.target.kind === "session" && m.request.target.sessionId === "wechat-test"
+      && !("at" in m.request) && !("every_seconds" in m.request))
+      && madeV2.some((m) => m.request.timing.kind === "at")
+      && madeV2.some((m) => m.request.timing.kind === "after" && m.request.timing.after_seconds === 60)
+      && madeV2.some((m) => m.request.timing.kind === "every" && m.request.timing.every_seconds === 3600),
+    JSON.stringify(madeV2.map((m) => m.request)));
+  check("0.2.2: the list is asked for active tasks from the start of the first page",
+    seenListV2.length === 1 && seenListV2[0].active === true && seenListV2[0].limit === 500 && seenListV2[0].offset === 0,
+    JSON.stringify(seenListV2));
+
+  const paged = [];
+  const paging = M.resolveHostSchedule({
+    async create() { throw new Error("unused"); },
+    async list(request) {
+      paged.push(request.offset);
+      if (request.offset === 0) {
+        return { items: Array.from({ length: 500 }, (_, i) => ({ prompt: `p${i}`, scheduledAt: "2026-01-01T00:00:00.000Z", target: { kind: "new" } })), total: 501 };
+      }
+      return { items: [{ prompt: "提醒:交房租", scheduledAt: "2026-01-11T14:00:00.000Z", target: { kind: "session", sessionId: "wechat-test" } }], total: 501 };
+    },
+    async catalog() { return []; },
+    async edit() { return {}; },
+    async view() { return {}; },
+  });
+  const pagedTasks = await paging.listSessionTasks("wechat-test");
+  check("0.2.2: a Host-wide list is paged to its end and filtered to this Session",
+    paged.join(",") === "0,500" && pagedTasks.length === 1 && pagedTasks[0].prompt === "提醒:交房租",
+    JSON.stringify({ paged, pagedTasks }));
+
+  const againV2 = await M.migrateLegacyReminders({ schedule: hostV2, sessionId: "wechat-test", events, markerPath: markerV2, now: () => NOW });
+  check("0.2.2: second start creates nothing (marker file)",
+    madeV2.length === 3 && againV2.created.length === 0, JSON.stringify(againV2));
+
   rmSync(dir, { recursive: true, force: true });
 
   // The loader half: with no host `schedule` service the callback never fires.
@@ -1180,11 +1277,130 @@ function check(name, ok, detail) {
     await fake.sendChain;
     check("past the per-turn cap a message is dropped and the caller is told so", dropped === false);
     check("a question the bot then waits on is never dropped by the cap",
-      asked === true && out.join() === "要继续吗?", out.join());
+      asked !== false && typeof asked.then === "function" && out.join() === "要继续吗?", out.join());
   }
   const toolSrc = readFileSync(join(ROOT, "src/tool.ts"), "utf-8");
-  check("send_wechat_text reports a capped message as not sent",
-    /if \(!bridge\.sendTextTo\(sender, finalText\)\)\s*\{\s*return \{ ok: false/.test(toolSrc));
+  check("send_wechat_text reports a capped message as not sent, and waits for the rest to go out",
+    /const delivery = bridge\.sendTextTo\(sender, finalText\);\s*if \(!delivery\) \{\s*return \{ ok: false/.test(toolSrc)
+      && /await settleDelivery\(delivery, exec\?\.signal\)/.test(toolSrc));
+
+  // issue #10: send_wechat_text said 「已发送」 as soon as the text was queued, and a failed send reached
+  // the log alone; Node gave up on each address after 250 ms while connecting, so on a slow network
+  // every reply was lost and nobody knew.
+  {
+    const api = await import(join(ROOT, "lib/ilink/api/api.js"));
+    const failed = (cause) => Object.assign(new TypeError("fetch failed"), { cause });
+    const connect = (code, address = "1.2.3.4") => Object.assign(new Error(`connect ${code} ${address}:443`), { code, syscall: "connect", address });
+    const several = (...errors) => Object.assign(new AggregateError(errors), { code: errors[0].code });
+    check("issue #10: a fetch that never connected (refused, every address timed out, DNS, undici's connect timeout) is told apart",
+      api.neverConnected(failed(connect("ECONNREFUSED")))
+        && api.neverConnected(failed(several(connect("ETIMEDOUT", "240e::7"), connect("ETIMEDOUT"))))
+        && api.neverConnected(failed(Object.assign(new Error("getaddrinfo ENOTFOUND x"), { code: "ENOTFOUND", syscall: "getaddrinfo" })))
+        && api.neverConnected(failed(Object.assign(new Error("Connect Timeout Error"), { code: "UND_ERR_CONNECT_TIMEOUT" }))));
+    const abort = Object.assign(new Error("This operation was aborted"), { name: "AbortError" });
+    check("…from one that may have reached WeChat (timed out or broke after connecting, or WeChat said no)",
+      !api.neverConnected(abort) && !api.neverConnected(failed(Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" })))
+        && !api.neverConnected(failed(Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET", syscall: "read" })))
+        && !api.neverConnected(failed(several(connect("ETIMEDOUT"), Object.assign(new Error("x"), { code: "ECONNRESET", syscall: "read" }))))
+        && !api.neverConnected(new Error("sendMessage ret=-2 errmsg=prepare failed")));
+    // The real thing: a port just let go of, through Node's own fetch; "localhost" has two addresses
+    // here (::1 and 127.0.0.1), so this is the several-addresses error as Node makes it.
+    const { createServer } = await import("node:net");
+    const freed = await new Promise((resolve) => { const srv = createServer().listen(0, "127.0.0.1", () => { const { port } = srv.address(); srv.close(() => resolve(port)); }); });
+    let real;
+    try { await fetch(`http://localhost:${freed}/`); } catch (err) { real = err; }
+    check("…and Node's own fetch to a port nobody listens on reads as never connected", real !== undefined && api.neverConnected(real),
+      `${String(real?.cause ?? real)} ${JSON.stringify((real?.cause?.errors ?? [real?.cause]).map((e) => [e?.code, e?.syscall]))}`);
+
+    const realFetch = globalThis.fetch;
+    let calls = 0;
+    const body = { msg: {} };
+    try {
+      globalThis.fetch = async () => {
+        calls += 1;
+        if (calls < 3) throw failed(connect("ECONNREFUSED"));
+        return new Response(JSON.stringify({ ret: 0, message_id: 7 }), { status: 200 });
+      };
+      const sent = await api.sendMessage({ baseUrl: "http://wechat.invalid/", token: "t", body });
+      check("issue #10: sendMessage tries again when it could not connect at all, and gets through", calls === 3 && sent.messageId === 7, `calls=${calls}`);
+      calls = 0;
+      globalThis.fetch = async () => { calls += 1; throw failed(Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" })); };
+      let err;
+      try { await api.sendMessage({ baseUrl: "http://wechat.invalid/", token: "t", body }); } catch (e) { err = e; }
+      check("…but never once a connection was made (it may have arrived)", calls === 1 && err !== undefined, `calls=${calls}`);
+      calls = 0;
+      globalThis.fetch = async () => { calls += 1; throw failed(connect("ECONNREFUSED")); };
+      err = undefined;
+      try { await api.getConfig({ baseUrl: "http://wechat.invalid/", token: "t", ilinkUserId: "u" }); } catch (e) { err = e; }
+      check("…and only sendMessage does: the other calls keep their own pace", calls === 1 && err !== undefined, `calls=${calls}`);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+
+    const net = await import("node:net");
+    const was = net.getDefaultAutoSelectFamilyAttemptTimeout();
+    try {
+      net.setDefaultAutoSelectFamilyAttemptTimeout(250);
+      const up = api.raiseConnectAttemptTimeout();
+      net.setDefaultAutoSelectFamilyAttemptTimeout(5000);
+      const kept = api.raiseConnectAttemptTimeout();
+      check("issue #10: the wait per address while connecting goes up to 2 s, and is never lowered (it is the whole DSH's)",
+        up.before === 250 && up.after === 2000 && kept.before === 5000 && kept.after === 5000 && net.getDefaultAutoSelectFamilyAttemptTimeout() === 5000,
+        JSON.stringify({ up, kept }));
+    } finally {
+      net.setDefaultAutoSelectFamilyAttemptTimeout(was);
+    }
+
+    const run = async (err, opts) => {
+      const kept = [];
+      const fake = {
+        turnMessageCount: 0, sendChain: Promise.resolve(), unansweredReminders: new Map(),
+        deps: { getAccount: () => ({ userId: "owner" }) },
+        sendText: async () => { if (err) throw err; },
+        typing: { noteDelivered() {} },
+        keep: (_s, item) => kept.push(item),
+      };
+      return { d: await WechatBridge.prototype.sendTextTo.call(fake, "u1", "在吗", opts), kept };
+    };
+    const windowShut = new Error("sendMessage ret=-2 errmsg=prepare failed");
+    const fine = await run(undefined);
+    const closed = await run(windowShut);
+    const closedQuestion = await run(windowShut, { transient: true });
+    const down = await run(failed(connect("ECONNREFUSED")));
+    const timedOut = await run(abort);
+    const noToken = await run(new Error("sendMessageWeixin: contextToken missing — refusing to send to avoid silent-drop"));
+    check("issue #10: sendTextTo answers how the send went: delivered; kept for after their next message; not sent, and why; maybe sent",
+      fine.d.ok === true
+        && closed.d.ok === false && closed.d.kept === true && closed.kept.length === 1
+        && closedQuestion.d.kept === false && closedQuestion.kept.length === 0 && /ret=-2/.test(closedQuestion.d.reason)
+        && down.d.kept === false && down.d.unsure === false && /连不上微信的服务器（ECONNREFUSED）/.test(down.d.reason)
+        && timedOut.d.unsure === true && noToken.d.unsure === false && /还没收到过对方的消息/.test(noToken.d.reason),
+      JSON.stringify([fine.d, closed.d, closedQuestion.d, down.d, timedOut.d, noToken.d]));
+
+    const tool = await import(join(ROOT, "lib/tool.js"));
+    const tools = new Map();
+    let next;
+    const fakeBridge = { activeSender: "u1", holdReply: async () => false, holdMessage: "", sendTextTo: () => next };
+    tool.registerSendFileTool({ tools: { register: (t) => tools.set(t.name, t) } }, {
+      getBridge: () => fakeBridge, getAccount: () => ({ configured: true, userId: "u1" }), config: { stripEmoji: false },
+    });
+    const send = tools.get("send_wechat_text");
+    const say = async (outcome, exec = {}) => { next = outcome; return send.execute({ text: "好的" }, exec); };
+    const r1 = await say(Promise.resolve({ ok: true }));
+    const r2 = await say(Promise.resolve({ ok: false, kept: false, unsure: false, reason: "连不上微信的服务器（ETIMEDOUT）" }));
+    const r3 = await say(Promise.resolve({ ok: false, kept: false, unsure: true, reason: "微信的服务器一直没有回应" }));
+    const r4 = await say(Promise.resolve({ ok: false, kept: true, reason: "微信现在不让 bot 主动发消息（对方一段时间没说话）" }));
+    const stop = new AbortController();
+    setTimeout(() => stop.abort(), 30);
+    const r5 = await say(new Promise(() => {}), { signal: stop.signal });
+    const r6 = await say(false);
+    check("issue #10: send_wechat_text says 「已发送」 only once WeChat has it; otherwise why, and whether to send it again",
+      r1.ok === true && r2.ok === false && /没有发出去，对方收不到这一条：连不上微信的服务器/.test(r2.message)
+        && r3.ok === false && /不确定发出去没有/.test(r3.message) && /不要再发这一条/.test(r3.message)
+        && r4.ok === false && r4.kept === true && /对方下次发消息后会自动补发/.test(r4.message)
+        && r5.ok === false && /可能已经发出/.test(r5.message) && r6.ok === false && /发满 10 条/.test(r6.message),
+      JSON.stringify([r1, r2, r3, r4, r5, r6]));
+  }
   check("the WeChat ask_user_question forwards the turn's abort signal",
     /askWechat\(q, undefined, exec\.signal\)/.test(toolSrc));
 
@@ -2080,7 +2296,7 @@ function check(name, ok, detail) {
   rmSync(dir, { recursive: true, force: true });
   const bridgeSrc = readFileSync(join(ROOT, "src/bridge.ts"), "utf-8");
   check("a reply WeChat refused is kept; a question or upload notice is not",
-    /if \(!opts\?\.transient && isSendWindowClosed\(err\)\) this\.keep\(sender, \{ kind: "text", at: due, text \}\)/.test(bridgeSrc)
+    /if \(!opts\?\.transient && isSendWindowClosed\(err\)\) \{\s*this\.keep\(sender, \{ kind: "text", at: due, text \}\)/.test(bridgeSrc)
       && /this\.sendTextTo\(sender, question, \{ uncapped: true, transient: true \}\)/.test(bridgeSrc)
       && /bridge\.sendTextTo\(sender, label, \{ transient: true \}\)/.test(readFileSync(join(ROOT, "src/tool.ts"), "utf-8")));
   check("the digest goes out only after they wrote again, and after the reply",
@@ -2391,11 +2607,31 @@ function check(name, ok, detail) {
   setLogLevel("error");
   const cal = await import(join(ROOT, "lib/mac-calendar.js"));
   const cfgMod = await import(join(ROOT, "lib/config.js"));
+  {
+    // PR 3: the Claude Code tools ride along on every request. On by default, but
+    // registered only when Claude Code is on this computer; off never registers them.
+    const peer = await import(join(ROOT, "lib/claude-peer.js"));
+    const bridgeSrc = readFileSync(join(ROOT, "src/bridge.ts"), "utf-8");
+    check("Claude Code tools: on by default, the card can flip it, and they register only when Claude Code is here",
+      cfgMod.DEFAULT_CONFIG.claudePeer === true && cfgMod.normalizeConfig({ claudePeer: false }).claudePeer === false
+        && typeof peer.claudeCodePresent === "function"
+        && /const claude = this\.config\.claudePeer !== false && claudeCodePresent\(\);\s*if \(claude\) registerClaudePeerTools\(/.test(bridgeSrc)
+        && /set\("claudePeer", next\)/.test(readFileSync(join(ROOT, "src/client.js"), "utf-8")));
+    const home = mkdtempSync(join(tmpdir(), "clawbot-noclaude-"));
+    const none = peer.claudeCodePresent(home, () => undefined);
+    const withProgram = peer.claudeCodePresent(home, () => "/somewhere/claude");
+    mkdirSync(join(home, ".claude", "projects"), { recursive: true });
+    const withSessions = peer.claudeCodePresent(home, () => undefined);
+    rmSync(home, { recursive: true, force: true });
+    check("Claude Code tools: no ~/.claude and no claude program = not here; either one = here",
+      none === false && withProgram === true && withSessions === true, JSON.stringify({ none, withProgram, withSessions }));
+  }
   check("calendar: off by default, with no name",
     cfgMod.DEFAULT_CONFIG.macCalendar === false && cfgMod.DEFAULT_CONFIG.macCalendarName === "");
   check("calendar: the tool switches are hot (the card can only write volatile fields), and flipping one restarts the listener",
     cfgMod.HOT_FIELDS.has("macCalendar") && cfgMod.HOT_FIELDS.has("codexPeer") && cfgMod.HOT_FIELDS.has("macCalendarName")
-      && /const toolSwitches = hot\.filter\(\(key\) => key === "macCalendar" \|\| key === "codexPeer"\);[\s\S]{0,400}await stopMonitor\([\s\S]{0,80}startMonitor\(\);/
+      && cfgMod.HOT_FIELDS.has("claudePeer")
+      && /const toolSwitches = hot\.filter\(\s*\(key\) => key === "macCalendar" \|\| key === "codexPeer" \|\| key === "claudePeer",?\s*\);[\s\S]{0,400}await stopMonitor\([\s\S]{0,80}startMonitor\(\);/
         .test(readFileSync(join(ROOT, "src/index.ts"), "utf-8")));
   {
     // The host's settings form refuses writes to non-volatile fields (silently,
@@ -3342,6 +3578,7 @@ function check(name, ok, detail) {
       const harness = new Function("deps", `
         let { ctx, config, sendText, codexPeer, pending, backlog, calendarHelper, alarms, uploadFileTo, fs,
               pickAccount, WechatBridge, InboundRouter, WorkspaceSessions, runMonitor, logger, carryOverLegacyReminders } = deps;
+              pickAccount, WechatBridge, InboundRouter, runMonitor, logger, carryOverLegacyReminders, prewarmSpeechHelper, logVoiceSetup } = deps;
         let bridge = null, router = null, monitorTask = null, currentAccount = null, warmSession, abort = new AbortController();
         ${monitorCode}
         const restart = (hot) => {
@@ -3370,6 +3607,8 @@ function check(name, ok, detail) {
           uploadFileTo: async () => ({}), fs: {}, pickAccount: () => ({ accountId: "acct", configured: true, userId: "owner" }),
           WechatBridge: FakeBridge, InboundRouter: class { handle() {} }, WorkspaceSessions: class {}, runMonitor,
           logger: { info() {}, warn() {}, error() {} }, carryOverLegacyReminders() {},
+          WechatBridge: FakeBridge, InboundRouter: class { handle() {} }, runMonitor,
+          logger: { info() {}, warn() {}, error() {} }, carryOverLegacyReminders() {}, prewarmSpeechHelper() {}, logVoiceSetup: async () => {},
         });
         hh.startMonitor();
         config.macCalendar = false;
@@ -3401,7 +3640,7 @@ function check(name, ok, detail) {
           uploadFileTo: async () => ({}), fs: {}, pickAccount: () => ({ accountId: "acct", configured: true, userId: "owner" }),
           WechatBridge: WaitingBridge, InboundRouter: class { handle() {} }, WorkspaceSessions: class {},
           runMonitor: ({ signal }) => (async () => { while (!signal.aborted) await sleep(5); })(),
-          logger: { info() {}, warn() {}, error() {} }, carryOverLegacyReminders() {},
+          logger: { info() {}, warn() {}, error() {} }, carryOverLegacyReminders() {}, prewarmSpeechHelper() {}, logVoiceSetup: async () => {},
         });
         hh.startMonitor();
         const ended = await Promise.race([hh.stopMonitor("switch").then(() => true), sleep(2000).then(() => false)]);
@@ -4134,6 +4373,59 @@ function check(name, ok, detail) {
     r = fakeRes();
     await perm.handlePermissionAction("settings", post({}), r, async () => { throw new Error("boom"); }, "darwin");
     check("电脑权限 buttons: a failure inside is an answer with a reason, not an empty error", r.status === 500 && /boom/.test(r.body.message), JSON.stringify(r.body));
+    // 重启 DSH: Full Disk Access reaches a running DSH only once it restarts, and a DSH launchd runs is
+    // held against DeepSeek Harness.app too — quitting the desktop app does not restart it.
+    {
+      const job = { XPC_SERVICE_NAME: "local.wechat-clawbot.web" };
+      const dshApp = { kind: "app", path: "/Applications/DeepSeek Harness.app", name: "DeepSeek Harness", file: "DeepSeek Harness.app", signing: "developer", dsh: true, via: "system" };
+      const r1 = perm.howToRelaunch(dshApp, job, 501);
+      const r2 = perm.howToRelaunch(dshApp, { XPC_SERVICE_NAME: "application.com.deepseek.dsh.686335511.686335517" }, 501);
+      const r3 = perm.howToRelaunch({ kind: "app", path: "/System/Applications/Utilities/Terminal.app", name: "Terminal", file: "Terminal.app", signing: "apple", dsh: false, via: "system" }, { XPC_SERVICE_NAME: "0" }, 501);
+      const r4 = perm.howToRelaunch(dshApp, { XPC_SERVICE_NAME: "x; rm -rf ~" }, 501);
+      check("重启 DSH: a launchd job is restarted by its own label; the desktop app's own label means the desktop app; a shell or an odd label, by hand",
+        r1.kind === "launchd" && r1.label === "local.wechat-clawbot.web" && r1.command === "launchctl kickstart -k gui/501/local.wechat-clawbot.web"
+          && r2.kind === "desktop" && r3.kind === "other" && r4.kind === "desktop", JSON.stringify([r1, r2, r3, r4]));
+      const asked = [];
+      const detached = (cmd, args) => asked.push([cmd, ...args].join(" "));
+      let rr = fakeRes();
+      await perm.handleRelaunch(post({ origin: "http://evil.example:3080", host: "evil.example:3080" }), rr, "darwin", job, detached);
+      const foreign = rr.status === 403;
+      rr = fakeRes();
+      await perm.handleRelaunch(get({}), rr, "darwin", job, detached);
+      const notPost = rr.status === 405;
+      rr = fakeRes();
+      await perm.handleRelaunch(post({}), rr, "darwin", { XPC_SERVICE_NAME: "application.com.deepseek.dsh.1.2" }, detached);
+      const notJob = rr.status === 409 && /手动重启/.test(rr.body.message);
+      check("重启 DSH: only the card's own JSON POST, and only for a DSH launchd runs", foreign && notPost && notJob && asked.length === 0, JSON.stringify(asked));
+      rr = fakeRes();
+      const ours = async () => true;
+      await perm.handleRelaunch({ ...post({}), body: { label: "com.apple.Finder" } }, rr, "darwin", job, detached, ours);
+      check("重启 DSH: asks launchd to restart this process's own job, never one from the request",
+        rr.status === 200 && asked.length === 1 && asked[0] === `/bin/launchctl kickstart -k gui/${process.getuid()}/local.wechat-clawbot.web`, JSON.stringify(asked));
+      // A label is inherited: the whale is a LaunchAgent, and the DSH it starts carries the whale's label in a
+      // process group of its own, so restarting that job would restart the whale and leave DSH as it was.
+      const whaleJob = { XPC_SERVICE_NAME: "com.example.dsh-whale" };
+      const whaleApp = { kind: "app", path: "/Applications/DSHWhale.app", name: "DSHWhale", file: "DSHWhale.app", signing: "developer", dsh: false, via: "system" };
+      const r5 = perm.howToRelaunch(whaleApp, whaleJob, 501, false);
+      const r6 = perm.howToRelaunch(dshApp, job, 501, false);
+      asked.length = 0;
+      rr = fakeRes();
+      await perm.handleRelaunch(post({}), rr, "darwin", whaleJob, detached, async () => false);
+      check("重启 DSH: a label inherited from a job that does not run this process is no launchd job (the whale's DSH), and the card restarts nothing",
+        r5.kind === "other" && r6.kind === "desktop" && rr.status === 409 && asked.length === 0, JSON.stringify([r5, r6, rr.status, asked]));
+      const runner = (print, group) => async (cmd) => (cmd === "/bin/launchctl" ? print : group);
+      const ok = (stdout) => ({ code: 0, stdout, stderr: "" });
+      const printed = (pid) => ok(`gui/501/com.example.job = {\n\tactive count = 1\n\tstate = running\n\tpid = ${pid}\n\tendpoints = {\n\t}\n}\n`);
+      const own = await perm.jobRunsThisProcess("com.example.job", runner(printed(5000), ok(" 5000\n")), 501, 5000);
+      const leader = await perm.jobRunsThisProcess("com.example.job", runner(printed(4242), ok(" 4242\n")), 501, 5000);
+      const whale = await perm.jobRunsThisProcess("com.example.job", runner(printed(6038), ok(" 48379\n")), 501, 48379);
+      const unknownJob = await perm.jobRunsThisProcess("com.example.job", runner({ code: 113, stdout: "", stderr: "Could not find service" }, ok(" 5000\n")), 501, 5000);
+      const notRunning = await perm.jobRunsThisProcess("com.example.job", runner(ok("gui/501/com.example.job = {\n\tstate = not running\n}\n"), ok(" 5000\n")), 501, 5000);
+      const noGroup = await perm.jobRunsThisProcess("com.example.job", runner(printed(5000), { code: 1, stdout: "", stderr: "" }), 501, 5000);
+      check("重启 DSH: a job runs this process when it is the job's own or in the job's process group; a job elsewhere, an unknown job, one not running, or no answer: no",
+        own === true && leader === true && whale === false && unknownJob === false && notRunning === false && noGroup === false,
+        JSON.stringify({ own, leader, whale, unknownJob, notRunning, noGroup }));
+    }
     perm.resetPermissionCaches();
   }
 
@@ -4186,6 +4478,17 @@ function check(name, ok, detail) {
     const t6 = permissionHint({ platform: "darwin", launcher: { kind: "unknown", reason: "x" }, fullDisk: "granted", fullDiskHere: "granted" }, true);
     check("card words: granted — says to whom; a DSH started before the grant needs one restart for its own file tools",
       /完全磁盘访问权限已开（开给了「终端」（Terminal））/.test(t5) && /重启一次 DSH/.test(t5) && /^完全磁盘访问权限已开：/.test(t6) && !/重启/.test(t6), `${t5} | ${t6}`);
+    const dshApp = { kind: "app", path: "/Applications/DeepSeek Harness.app", name: "DeepSeek Harness", file: "DeepSeek Harness.app", signing: "developer", dsh: true };
+    const t5a = permissionHint({ platform: "darwin", launcher: dshApp, fullDisk: "granted", fullDiskHere: "denied",
+      relaunch: { kind: "launchd", label: "local.wechat-clawbot.web", command: "launchctl kickstart -k gui/501/local.wechat-clawbot.web" } }, true);
+    const t5b = permissionHint({ platform: "darwin", launcher: dshApp, fullDisk: "granted", fullDiskHere: "denied", relaunch: { kind: "desktop" } }, true);
+    const t5c = permissionHint({ platform: "darwin", launcher: whale, fullDisk: "granted", fullDiskHere: "denied", relaunch: { kind: "other" } }, true);
+    check("card words: granted before a restart — a launchd DSH says the desktop app will not restart it and points at 重启 DSH (and the command); "
+      + "DSH Desktop: ⌘Q and reopen; the whale: its own restart; Terminal: Ctrl+C there",
+      /后台服务（launchd 的 local\.wechat-clawbot\.web）/.test(t5a) && /退出再打开 DSH 桌面版不会重启它/.test(t5a) && /点下面「重启 DSH」/.test(t5a)
+        && /launchctl kickstart -k gui\/501\/local\.wechat-clawbot\.web/.test(t5a)
+        && /退出 DSH 桌面版（⌘Q）再打开/.test(t5b) && /在小鲸鱼的面板里点「重启服务」/.test(t5c) && /在「终端」（Terminal）里停掉 DSH（Ctrl\+C）再运行一次/.test(t5),
+      `${t5a} | ${t5b} | ${t5c} | ${t5}`);
     const t7 = permissionHint({ platform: "darwin", launcher: terminal, fullDisk: "unknown" }, true);
     check("card words: when the probe has no answer, it still names the program to open it for",
       /查不出「完全磁盘访问权限」开没开/.test(t7) && /要开就开给启动 DSH 的程序「终端」（Terminal）/.test(t7) && !/文件夹都不在/.test(t7), t7);
@@ -4218,7 +4521,7 @@ function check(name, ok, detail) {
       && /const pressPermission = async \(url, done\) => \{\s*if \(permPressing\.current\) return;\s*permPressing\.current = true;[\s\S]{0,400}fetch\(url, \{ method: "POST", headers: \{ "content-type": "application\/json" \}/.test(clientSrc)
       && /registerPermissionRoutes\(ctx\);/.test(readFileSync(join(ROOT, "src/index.ts"), "utf-8")));
   check("电脑权限: the row looks again soon after a look got nothing back (a refusal keeps the pace of the last answer), shows only the newest answer, and drops a button's words once nothing is left to do",
-    /if \(d !== null\) waiting = d\.platform === "darwin" && d\.fullDisk !== "granted";\s*timer = setTimeout\(tick, retry \? 5000 : waiting \? 4000 : 60000\);/.test(clientSrc)
+    /if \(d !== null\) waiting = d\.platform === "darwin" && \(d\.fullDisk !== "granted" \|\| d\.fullDiskHere === "denied"\);\s*timer = setTimeout\(tick, retry \? 5000 : waiting \? 4000 : 60000\);/.test(clientSrc)
       && /const lost = noAnswer\(e\);\s*setPerm\(lost\);\s*next\(null, lost\.status !== 403\);/.test(clientSrc)
       && /if \(!alive \|\| n <= shown\) return false;/.test(clientSrc)
       && /permButtons\.length > 0 && permAction !== null && permAction\.text/.test(clientSrc));
@@ -4422,6 +4725,48 @@ function check(name, ok, detail) {
   check("0.2.2 模型选择:设置里没钉模型时,不去改网页上的选择", b.selects.length === 0, JSON.stringify(b.selects));
   await b.bridge.dispose();
 
+  // Not pinned, and the next WeChat message arrives after a pick in the web UI (PR 2):
+  // installSelection() runs again on the live agent and must not put the startup
+  // default back.
+  {
+    let publishing = false;
+    const selects = [];
+    const state = { recorded: { provider: "zhipu", model: "glm-5.3-flash" } };
+    let globalDefault = { provider: "zhipu", model: "glm-5.3-flash" };
+    const agent = { inject: () => {}, session: { requestHeader: () => undefined },
+      model: { current: () => ({ ...state.recorded }), select: (sel) => {
+        if (publishing) throw new Error("session append cannot reenter while another append is being published");
+        selects.push(sel); state.recorded = { ...sel };
+      } } };
+    const config = { ...DEFAULT_CONFIG, sessionId: "sim-follow", autoMemory: false, idleCompaction: false };
+    const deps = { getAccount: () => ({ configured: true, userId: "o@im.wechat" }), getContextToken: () => "", pending: new PendingRegistry() };
+    const ctx = { agents: { get: () => agent },
+      get: (name) => name === "agentDefaultModel" ? { currentSelection: () => ({ ...globalDefault }) } : undefined };
+    const bridge = new WechatBridge(ctx, config, async () => {}, deps);
+    const quiet = new Proxy({}, { get: () => () => {} });
+    bridge.typing = quiet;
+    bridge.idleCompact = quiet;
+    const agentCtx = { on: () => () => {}, get: () => undefined };
+    const ev = (type, data) => {
+      publishing = true;
+      try { bridge.onSessionEvent({ id: "sim-follow" }, { type, data, seq: 1, time: Date.now() }); }
+      finally { publishing = false; }
+    };
+    bridge.installSelection(agentCtx);
+    await sleep(10);
+    const pick = { provider: "opencode-go", model: "deepseek-v4.1-flash", reasoningEffort: "high" };
+    state.recorded = { ...pick };
+    globalDefault = { ...pick };
+    ev("model/selection", pick);
+    await sleep(10);
+    bridge.installSelection(agentCtx);   // the next WeChat message
+    await sleep(10);
+    check("没钉模型:网页上给小bot会话选的模型,下一条微信来了也照用(不改回启动时的默认)",
+      state.recorded.provider === "opencode-go" && state.recorded.model === "deepseek-v4.1-flash"
+        && state.recorded.reasoningEffort === "high" && selects.length === 0, JSON.stringify({ recorded: state.recorded, selects }));
+    await bridge.dispose();
+  }
+
   // An older host's agent has no `model`: nothing is recorded and nothing throws.
   const c = make(undefined, { durable: false });
   let threw = false;
@@ -4434,6 +4779,25 @@ function check(name, ok, detail) {
     /this\.recordSelection\("建好或恢复了微信会话", this\.handle\.agent\);/.test(src));
   check("0.2.2:新的 plugin_manager(能装、停、删插件)不给微信会话用",
     /const deny = \[[\s\S]*?"plugin_manager",[\s\S]*?\];/.test(src));
+}
+
+// ------------------------- 派活默认模型:设置卡片上能选
+// 以前只能手改 cordis.patch.yml 的 taskProvider / taskModel / taskEffort。三个都是热字段(上面「卡片写的字段必须全是热字段」那项管着),
+// 这里查卡片:模型和 provider 一起写(只写一个,派活会拿半个路由去找模型);换模型时思考等级清掉(档位跟着模型走);恢复默认三个一起清。
+{
+  const clientSrc = readFileSync(join(ROOT, "src/client.js"), "utf-8");
+  const cfgMod = await import(join(ROOT, "lib/config.js"));
+  const block = clientSrc.slice(clientSrc.indexOf('label: "派活默认模型"'), clientSrc.indexOf('label: "把图片直接给模型看"'));
+  check("dispatch model: the card has 派活默认模型 and 派活思考等级, and the three fields are hot",
+    block.includes('label: "派活思考等级"') && ["taskProvider", "taskModel", "taskEffort"].every((k) => cfgMod.HOT_FIELDS.has(k)));
+  check("dispatch model: picking a model writes provider and model together and clears the depth; 网页的默认模型 clears both",
+    /clear\("taskEffort"\);\s*if \(e\.target\.value === ""\) \{ clear\("taskProvider"\); clear\("taskModel"\); return; \}\s*const pair = JSON\.parse\(e\.target\.value\);\s*set\("taskProvider", pair\[0\]\);\s*set\("taskModel", pair\[1\]\);/.test(block));
+  check("dispatch model: 恢复默认 clears all three; a value not in the model list is still shown, not silently replaced",
+    /onReset: \(\) => \{ clear\("taskProvider"\); clear\("taskModel"\); clear\("taskEffort"\); \}/.test(block)
+      && /（不在模型清单里）/.test(block) && /（不在这个模型的档位里）/.test(block));
+  check("dispatch model: the depth list is the chosen model's (from the same catalogue as the bot's own)",
+    /const taskEfforts = \(taskModelRow && taskModelRow\.efforts\) \|\| \[\];/.test(clientSrc)
+      && /if \(next === ""\) clear\("taskEffort"\); else set\("taskEffort", next\);/.test(block));
 }
 
 rmSync(STATE, { recursive: true, force: true });
