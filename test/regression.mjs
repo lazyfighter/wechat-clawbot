@@ -3577,8 +3577,7 @@ function check(name, ok, detail) {
       const iifeBody = src.slice(iifeStart + "void (async () => {".length, iifeEnd);
       const harness = new Function("deps", `
         let { ctx, config, sendText, codexPeer, pending, backlog, calendarHelper, alarms, uploadFileTo, fs,
-              pickAccount, WechatBridge, InboundRouter, WorkspaceSessions, runMonitor, logger, carryOverLegacyReminders } = deps;
-              pickAccount, WechatBridge, InboundRouter, runMonitor, logger, carryOverLegacyReminders, prewarmSpeechHelper, logVoiceSetup } = deps;
+              pickAccount, WechatBridge, InboundRouter, WorkspaceSessions, runMonitor, logger, carryOverLegacyReminders, prewarmSpeechHelper, logVoiceSetup, MeetingReminder } = deps;
         let bridge = null, router = null, monitorTask = null, currentAccount = null, warmSession, abort = new AbortController();
         ${monitorCode}
         const restart = (hot) => {
@@ -3606,9 +3605,8 @@ function check(name, ok, detail) {
           pending: { abortAll() {}, close() {}, reopen() {} }, backlog: {}, calendarHelper: { prepare: async () => {} }, alarms: {},
           uploadFileTo: async () => ({}), fs: {}, pickAccount: () => ({ accountId: "acct", configured: true, userId: "owner" }),
           WechatBridge: FakeBridge, InboundRouter: class { handle() {} }, WorkspaceSessions: class {}, runMonitor,
-          logger: { info() {}, warn() {}, error() {} }, carryOverLegacyReminders() {},
-          WechatBridge: FakeBridge, InboundRouter: class { handle() {} }, runMonitor,
           logger: { info() {}, warn() {}, error() {} }, carryOverLegacyReminders() {}, prewarmSpeechHelper() {}, logVoiceSetup: async () => {},
+          MeetingReminder: class { constructor() {} },
         });
         hh.startMonitor();
         config.macCalendar = false;
@@ -3641,6 +3639,7 @@ function check(name, ok, detail) {
           WechatBridge: WaitingBridge, InboundRouter: class { handle() {} }, WorkspaceSessions: class {},
           runMonitor: ({ signal }) => (async () => { while (!signal.aborted) await sleep(5); })(),
           logger: { info() {}, warn() {}, error() {} }, carryOverLegacyReminders() {}, prewarmSpeechHelper() {}, logVoiceSetup: async () => {},
+          MeetingReminder: class { constructor() {} },
         });
         hh.startMonitor();
         const ended = await Promise.race([hh.stopMonitor("switch").then(() => true), sleep(2000).then(() => false)]);

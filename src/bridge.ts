@@ -31,6 +31,7 @@ import { registerVoiceSetupTools, type VoiceSetupDeps } from "./voice-setup.js";
 import { registerCodexPeerTools, type CodexPeer } from "./codex-peer.js";
 import { registerCalendarTools, type CalendarHelper, type OwnerAnswer } from "./mac-calendar.js";
 import { registerAlarmTools, type AlarmService } from "./mac-alarms.js";
+import { registerMeetingTool, type MeetingReminder } from "./meeting-reminder.js";
 import { registerClockReadingFilter, registerLateScheduleNotes } from "./time-context.js";
 import { setApprovalPolicy } from "@deepseek-ai/dsh-user-approval";
 // `@deepseek-ai/dsh-agent-presets` (and its `ctx.agentPresets` type
@@ -122,6 +123,8 @@ export type BridgeDeps = {
   calendarHelper?: CalendarHelper;
   /** Alarms (urgent reminders), registered with the calendar tools: both are 全天候秘书. */
   alarms?: AlarmService;
+  /** 会议提前 5 分钟的微信提醒(meeting-reminder.ts)。 */
+  meetings?: MeetingReminder;
 };
 
 /**
@@ -1999,6 +2002,9 @@ export class WechatBridge {
             alarms: this.deps.alarms,
           });
         }
+      }
+      if (this.deps.meetings !== undefined) {
+        registerMeetingTool(agentCtx, this.deps.meetings);
       }
       this.restrictTools(agentCtx);
       // DSH 0.2.1's standard preset adds a clock reading whose browser time

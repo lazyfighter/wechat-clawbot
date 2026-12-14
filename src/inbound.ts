@@ -15,6 +15,7 @@ import { lookupQuoteMessage, recordQuoteMessage } from "./quote-history.js";
 import type { ResolvedWeixinAccount } from "./ilink/auth/accounts.js";
 import type { ClawbotConfig } from "./config.js";
 import type { WechatBridge } from "./bridge.js";
+import type { MeetingReminder } from "./meeting-reminder.js";
 import type { WorkspaceSessions } from "./workspace-sessions.js";
 import { PendingRegistry } from "./pending.js";
 import { loadContextToken, saveContextToken } from "./state.js";
@@ -191,6 +192,8 @@ export class InboundRouter {
   /** `@助理-<workspace>` routing; absent in compositions without one. */
   private readonly workspaces: WorkspaceSessions | undefined;
   private readonly transcribeVoice: (item: MessageItem) => Promise<VoiceOutcome>;
+  /** 会议邀请自动排微信提醒;没有宿主定时服务时缺席。 */
+  private readonly meetings: MeetingReminder | undefined;
 
   constructor(deps: {
     config: ClawbotConfig;
@@ -203,6 +206,7 @@ export class InboundRouter {
     hostSpeech?: () => HostSpeech | undefined;
     /** Tests stand in for the speech models. */
     transcribeVoice?: (item: MessageItem) => Promise<VoiceOutcome>;
+    meetings?: MeetingReminder;
   }) {
     this.config = deps.config;
     this.account = deps.account;
@@ -216,6 +220,7 @@ export class InboundRouter {
       helper: sharedSpeechHelper(),
       ...(deps.hostSpeech === undefined ? {} : { hostSpeech: deps.hostSpeech }),
     }));
+    this.meetings = deps.meetings;
   }
 
   /** Whether a sender may talk to the agent. */
@@ -436,9 +441,15 @@ export class InboundRouter {
       if (await this.workspaces.tryHandle(sender, body, extra)) return;
     }
 
+    // 转发的会议邀请(腾讯会议等):在模型看到之前就排好开始前 5 分钟的微信
+    // 提醒,不依赖模型记不记得。只认机主本人、发到共享会话的消息。
+    const meetingNote = this.meetings !== undefined && sender === this.account.userId && body !== ""
+      ? await this.meetings.considerInvite(body).catch(() => undefined) ?? ""
+      : "";
+
     // Route into the shared WeChat session (fire-and-forget: the reply is
     // streamed back by the bridge when the turn completes).
-    const content = [quotePrefix, body, mediaNote].filter(Boolean).join("\n");
+    const content = [quotePrefix, body, mediaNote, meetingNote].filter(Boolean).join("\n");
     // firstImagePath 让 bridge 能把图片本身附上,而不只是给一个路径。
     await this.bridge.enqueueMessage(sender, content, firstImagePath);
   }

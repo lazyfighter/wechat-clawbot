@@ -32,6 +32,7 @@ import { registerOwnerNotifyTool } from "./owner-notify.js";
 import { onTaskSessionEvent, registerReportTaskTool, REPORT_TOOL, resumeCodexTasks, resumeDshTasks, taskTable } from "./tasks.js";
 import { CalendarHelper, HELPER_NAME, registerCalendarStatusRoute } from "./mac-calendar.js";
 import { AlarmService, registerCardRoutes } from "./mac-alarms.js";
+import { MeetingReminder } from "./meeting-reminder.js";
 import { CodexPeer } from "./codex-peer.js";
 import { claimInstance } from "./instance-guard.js";
 import { CodexProgressStore } from "./codex-progress.js";
@@ -418,6 +419,11 @@ export function apply(ctx: Context, rawConfig?: Partial<ClawbotConfig>): () => P
       return;
     }
     currentAccount = account;
+    // 会议提醒走宿主的任务表:重启后还在,到点由宿主唤醒这个会话。
+    const meetings = new MeetingReminder({
+      getSchedule: () => hostSchedule,
+      sessionId: () => config.sessionId,
+    });
     bridge = new WechatBridge(ctx, config, sendText, {
       codexPeer,
       getAccount: () => currentAccount,
@@ -426,6 +432,7 @@ export function apply(ctx: Context, rawConfig?: Partial<ClawbotConfig>): () => P
       backlog,
       calendarHelper,
       alarms,
+      meetings,
       // A kept file goes through the same compression and CDN checks as send_wechat_file.
       sendFile: async (to, file) => {
         const bound = currentAccount;
@@ -448,6 +455,7 @@ export function apply(ctx: Context, rawConfig?: Partial<ClawbotConfig>): () => P
       bridge,
       pending,
       sendText,
+      meetings,
       workspaces: new WorkspaceSessions(ctx, sendText, (agentCtx) => {
         // A workspace agent driven from WeChat must ask through WeChat too.
         registerWechatAskTool(agentCtx, {

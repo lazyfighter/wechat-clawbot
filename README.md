@@ -18,12 +18,21 @@ After nearly two months of development and real-world use, `wechat-clawbot` has 
 - **Sends files back**: "send me README.md", "make a chart and send it". Images, PDFs, Office files and archives all work
 - **"Typing…"**: while it thinks, works or sends you a file, WeChat shows the bot as typing, just like a person, until the reply arrives
 - **Reminders**: "remind me at 9 tomorrow to hand in the report", and you get a WeChat message on time
+- **Meetings 5 minutes early**: forward a meeting invite to it, or say "meeting at 10 tomorrow", and 5 minutes before it starts WeChat gets the topic, time, meeting number, join link and place
 - **Long-term memory**: remembers your habits and preferences, so you don't have to repeat them
 - **Asks before it acts**: anything that needs your approval (e.g. touching files outside its working directory) is asked in WeChat; reply `同意` / `拒绝` (or `yes` / `no`)
 - **Understands quotes**: reply to an older message with WeChat's quote feature and it knows which one you mean
 - **Long chats stay quick**: when the conversation gets long, it tidies older messages into a summary during a quiet spell after a reply, so your next message never waits for it
 - **Hands jobs off**: "Open a session and tidy up this week's notes, tell me when it's done." It starts a separate conversation on your computer for the job and keeps chatting with you. When the job is done, stuck, or needs your call, you hear about it on WeChat. Codex can take a job too.
 - **All-day secretary (macOS only, off until you turn it on)**: plans your days and creates events from the Mac's calendar, and sets alarms that really ring. It plans by default rules you can rewrite, and you set up any daily routine in chat.
+
+## Meetings, 5 minutes early on WeChat
+
+Forward a meeting invite to the bot (Tencent Meeting, Feishu, DingTalk, Zoom… as long as it has a topic line and a time line). It reads the topic, time, meeting number, join link and place, and sends exactly that to WeChat **5 minutes before the meeting starts**. A meeting you mention in chat ("meeting with Haina at 10 tomorrow") gets the same reminder alongside the Mac reminder it records.
+
+- It does not replace the Mac reminder: that one stays, and the WeChat message is the 5-minute heads-up on top.
+- One reminder per meeting; a meeting that has already started is not announced.
+- As with any scheduled message, the Mac has to be awake with DSH running at that moment.
 
 ## All-day secretary: plan your days and set alarms from WeChat (new; macOS only, off until you turn it on)
 
